@@ -27,6 +27,7 @@ def promote(stage, target, restart, health):
     if backup.exists():
         raise FileExistsError(f"Previous backup exists: {backup}; inspect it before deploying again")
     had_previous = target.exists()
+    stage.chmod(0o755)  # mkdtemp creates 0700, but the service runs as a non-root user.
     if had_previous:
         target.rename(backup)
     try:

@@ -22,10 +22,11 @@ class TestDeploy(unittest.TestCase):
             stage = root / "release"
             target.mkdir()
             (target / "VERSION").write_text("old")
-            stage.mkdir()
+            stage.mkdir(mode=0o700)
             (stage / "VERSION").write_text("new")
             calls = []
             backup = self.load().promote(stage, target, lambda: calls.append("restart"), lambda: calls.append("health"))
+            self.assertEqual(target.stat().st_mode & 0o777, 0o755)
             self.assertEqual((target / "VERSION").read_text(), "new")
             self.assertEqual((backup / "VERSION").read_text(), "old")
             self.assertEqual(calls, ["restart", "health"])
