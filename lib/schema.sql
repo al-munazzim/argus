@@ -24,6 +24,27 @@ CREATE TABLE IF NOT EXISTS issues (
     FOREIGN KEY (repo_id) REFERENCES repos(id)
 );
 
+-- Independent proactive work queue; existing databases migrate on `argus work`.
+CREATE TABLE IF NOT EXISTS work_items (
+    id TEXT PRIMARY KEY,
+    url TEXT NOT NULL,
+    source TEXT NOT NULL CHECK(source IN ('explicit','assignment')),
+    mode TEXT NOT NULL CHECK(mode IN ('act','watch')),
+    state TEXT NOT NULL DEFAULT 'active' CHECK(state IN ('active','blocked','done')),
+    next_action TEXT,
+    blocker_trigger TEXT,
+    observed_fingerprint TEXT,
+    delivered_fingerprint TEXT,
+    last_check TEXT,
+    due_at TEXT,
+    recheck_at TEXT,
+    pending INTEGER NOT NULL DEFAULT 1 CHECK(pending IN (0,1)),
+    inflight_fingerprint TEXT,
+    inflight_payload TEXT,
+    attempt INTEGER NOT NULL DEFAULT 0,
+    attempted_at TEXT
+);
+
 -- GitHub notifications
 CREATE TABLE IF NOT EXISTS notifications (
     id TEXT PRIMARY KEY,

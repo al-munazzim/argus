@@ -62,6 +62,26 @@ The install script outputs this block — just copy it to your HEARTBEAT.md.
 make test
 ```
 
+## Proactive work queue
+
+The independent `work_items` table lives in the same SQLite database as notifications; it does not alter notification triage. The first `work` command migrates existing databases in place. GitHub discovery is read-only and restricted to open issues/PRs assigned to `al-munazzim` in `cryptoadvance/specter-desktop`; explicit URLs may point to other GitHub repositories. Only exact issue/PR URLs are accepted. No issues, comments, assignments, or PRs are created by this command.
+
+```sh
+argus work add 'https://github.com/cryptoadvance/specter-desktop/issues/42' --mode act
+argus work add 'https://github.com/owner/repo/pull/42' --mode watch
+argus work list
+argus work monitor --retry-hours 24
+argus work set 'cryptoadvance/specter-desktop#42' blocked --next-action 'Wait for review' --blocker-trigger 'Review arrives' --recheck-at '2026-12-10T12:00:00Z'
+argus work ack 'cryptoadvance/specter-desktop#42' '["open","2026-12-03T12:00:00Z"]'
+argus work set 'cryptoadvance/specter-desktop#42' active --next-action 'Address review'
+argus work set 'cryptoadvance/specter-desktop#42' done
+argus work remove 'owner/repo#42'  # explicit URLs only; use for invalid/obsolete enrollment
+```
+
+`monitor` outputs one JSON object. `{"item": null, "wake": false}` means no LLM work; otherwise `item` contains at most one canonical `owner/repo#N`, URL, mode, state, next action, blocker trigger, fingerprint, and attempt number. **After doing the work and recording its action/state, acknowledge the exact emitted fingerprint** with `argus work ack <id> '<fingerprint>'`; the example fingerprint above is illustrative, so copy the actual JSON string from the monitor output. `set blocked` alone does not acknowledge. Until ack, monitor stays silent (`wake=false`) on subsequent ticks; after the configurable interval (default 24 hours), it increments the attempt to re-wake a failed/timed-out agent. If the remote item changes while unacknowledged, the newer fingerprint is delivered after ack. Acknowledgment is explicit, not proof of an external GitHub action; consumers must only call it after recording their work. `set done` intentionally closes an item, and `remove` deletes only explicit enrollment. Assignment-sourced items become done when no longer assigned, preventing stale repeated work.
+
+`act` wakes for new work; `watch` establishes a baseline without waking and wakes on subsequent GitHub state/update changes. For multiple agent runs on the same active item, acknowledge the verified current step **before** `work set <id> active --next-action 'new step'`; changing the next action after ack queues one new wake. Do not endlessly requeue an unchanged next action. Blocked items never wake solely because a date is stale; a changed GitHub fingerprint can wake them. `due_at` and `recheck_at` are stored scheduling hints, not standalone wake triggers. Call `monitor` from an external scheduler if desired; Argus does not create one. Failed/incomplete GitHub reads exit nonzero without advancing work observations. In Hermes, copy `scripts/hermes_work_gate.py` to `~/.hermes/scripts/argus_work_gate.py` and use it as an agent-backed cron job's `script=`. It emits `{"wakeAgent": false}` on a no-work tick, avoiding even a one-off LLM wake on the return to idle. The scheduler script must stay inside the Hermes scripts directory; the Argus copy is the versioned source.
+
 ## Commands
 
 ### Core
