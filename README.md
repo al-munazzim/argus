@@ -62,6 +62,22 @@ The install script outputs this block — just copy it to your HEARTBEAT.md.
 make test
 ```
 
+## Proactive work queue
+
+The independent `work_items` table lives in the same SQLite database as notifications; it does not alter notification triage. The first `work` command migrates existing databases in place. GitHub discovery is read-only and restricted to open issues/PRs assigned to `al-munazzim` in `cryptoadvance/specter-desktop`; explicit URLs may point to other GitHub repositories. Only exact issue/PR URLs are accepted. No issues, comments, assignments, or PRs are created by this command.
+
+```sh
+argus work add 'https://github.com/cryptoadvance/specter-desktop/issues/42' --mode act
+argus work add 'https://github.com/owner/repo/pull/42' --mode watch
+argus work list
+argus work monitor
+argus work set 'cryptoadvance/specter-desktop#42' blocked --next-action 'Wait for review' --blocker-trigger 'Review arrives' --recheck-at '2026-12-10T12:00:00Z'
+argus work set 'cryptoadvance/specter-desktop#42' active --next-action 'Address review'
+argus work set 'cryptoadvance/specter-desktop#42' done
+```
+
+`monitor` outputs one JSON object. `{"item": null, "wake": false}` means no LLM work; otherwise `item` contains at most one canonical `owner/repo#N`, URL, mode, state, next action, blocker trigger, and fingerprint. `act` wakes once for new work; `watch` establishes a baseline without waking and wakes on subsequent GitHub state/update changes. Blocked items never wake solely because a date is stale; a changed GitHub fingerprint can wake them. `due_at` and `recheck_at` are stored scheduling hints, not standalone wake triggers. Call `monitor` from an external scheduler if desired; Argus does not create one. Failed/incomplete GitHub reads exit nonzero without advancing work observations.
+
 ## Commands
 
 ### Core

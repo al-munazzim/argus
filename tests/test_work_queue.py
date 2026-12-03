@@ -1,0 +1,147 @@
+"""Proactive queue contract; no GitHub writes and no production DB."""
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'lib'))
+import work_queue as work
+
+
+class WorkQueueTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = Path(self.tmp.name) / 'argus.db'
+        self.conn = sqlite3.connect(self.db)
+        self.conn.row_factory = sqlite3.Row
+        self.conn.execute('CREATE TABLE notifications (id TEXT PRIMARY KEY, title TEXT)')
+        self.conn.execute("INSERT INTO notifications VALUES ('n1', 'keep')")
+        self.conn.commit()
+        work.migrate(self.conn)
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def item(self, number, kind='issues', updated='2026-01-01T00:00:00Z'):
+        return {'html_url': f'https://github.com/cryptoadvance/specter-desktop/{kind}/{number}',
+                'updated_at': updated, 'state': 'open', 'assignee': {'login': 'al-munazzim'}}
+
+    def test_existing_database_migration_is_idempotent_and_isolated(self):
+        work.migrate(self.conn)
+        self.assertEqual(self.conn.execute('SELECT title FROM notifications WHERE id="n1"').fetchone()[0], 'keep')
+        self.assertIn('work_items', {r[0] for r in self.conn.execute('SELECT name FROM sqlite_master')})
+
+    def test_fresh_schema_contains_independent_work_table(self):
+        fresh = sqlite3.connect(':memory:')
+        fresh.executescript((ROOT / 'lib/schema.sql').read_text())
+        self.assertIn('work_items', {r[0] for r in fresh.execute('SELECT name FROM sqlite_master')})
+        fresh.close()
+
+    def test_url_validation_and_canonical_identity(self):
+        valid = 'https://github.com/cryptoadvance/specter-desktop/pull/42'
+        self.assertEqual(work.canonical(valid), 'cryptoadvance/specter-desktop#42')
+        for bad in (valid + '/', valid + '?x=1', valid.replace('github.com', 'github.com.evil'),
+                    valid.replace('https:', 'http:'), valid.replace('/42', '/042'),
+                    valid.replace('/pull/', '/issues/') + '#comment'):
+            with self.assertRaises(ValueError):
+                work.canonical(bad)
+
+    def test_explicit_add_is_deduplicated_and_mode_is_preserved(self):
+        url = self.item(3)['html_url']
+        self.assertTrue(work.add(self.conn, url, 'watch'))
+        self.assertFalse(work.add(self.conn, url, 'act'))
+        self.assertEqual(self.conn.execute('SELECT mode FROM work_items').fetchone()[0], 'watch')
+
+    def test_assignment_discovery_pages_and_deduplicates(self):
+        calls = []
+        def fetch(endpoint):
+            calls.append(endpoint)
+            if '&page=1' in endpoint:
+                return {'total_count': 3, 'incomplete_results': False, 'items': [self.item(2), self.item(1)]}
+            return {'total_count': 3, 'incomplete_results': False, 'items': [self.item(2)]}
+        self.assertEqual(work.discover(fetch), [self.item(1), self.item(2)])
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(all('assignee%3Aal-munazzim' in c for c in calls))
+
+    def test_monitor_budget_and_unchanged_act(self):
+        work.add(self.conn, self.item(1)['html_url'], 'act')
+        work.add(self.conn, self.item(2)['html_url'], 'act')
+        fetch = lambda endpoint: {'total_count': 0, 'incomplete_results': False, 'items': []} if endpoint.startswith('search/') else self.item(int(endpoint.rsplit('/', 1)[1]))
+        first = work.monitor(self.conn, fetch)
+        self.assertEqual(first['item']['id'], 'cryptoadvance/specter-desktop#1')
+        self.assertEqual(work.monitor(self.conn, fetch)['item']['id'], 'cryptoadvance/specter-desktop#2')
+        self.assertEqual(work.monitor(self.conn, fetch), {'wake': False, 'item': None})
+
+    def test_multiple_changes_remain_queued_across_one_item_wakes(self):
+        for n in (1, 2):
+            work.add(self.conn, self.item(n)['html_url'], 'watch')
+        current = ['2026-01-01T00:00:00Z']
+        def fetch(ep):
+            if ep.startswith('search/'):
+                return {'total_count': 0, 'incomplete_results': False, 'items': []}
+            return self.item(int(ep.rsplit('/', 1)[1]), updated=current[0])
+        self.assertFalse(work.monitor(self.conn, fetch)['wake'])
+        current[0] = '2026-01-02T00:00:00Z'
+        self.assertEqual(work.monitor(self.conn, fetch)['item']['id'], 'cryptoadvance/specter-desktop#1')
+        self.assertEqual(work.monitor(self.conn, fetch)['item']['id'], 'cryptoadvance/specter-desktop#2')
+        self.assertFalse(work.monitor(self.conn, fetch)['wake'])
+
+    def test_watch_waits_for_change_and_blocked_does_not_wake_when_stale(self):
+        url = self.item(8)['html_url']
+        work.add(self.conn, url, 'watch')
+        current = [self.item(8)]
+        fetch = lambda ep: {'total_count': 0, 'incomplete_results': False, 'items': []} if ep.startswith('search/') else current[0]
+        self.assertEqual(work.monitor(self.conn, fetch), {'wake': False, 'item': None})
+        current[0] = self.item(8, updated='2026-01-02T00:00:00Z')
+        self.assertTrue(work.monitor(self.conn, fetch)['wake'])
+        work.set_state(self.conn, 'cryptoadvance/specter-desktop#8', 'blocked', blocker_trigger='review arrives', recheck_at='2000-01-01T00:00:00Z')
+        self.assertEqual(work.monitor(self.conn, fetch), {'wake': False, 'item': None})
+        current[0] = self.item(8, updated='2026-01-03T00:00:00Z')
+        self.assertTrue(work.monitor(self.conn, fetch)['wake'])
+        self.assertEqual(work.monitor(self.conn, fetch), {'wake': False, 'item': None})
+
+    def test_fetch_error_or_incomplete_search_fails_closed(self):
+        work.add(self.conn, self.item(7)['html_url'], 'act')
+        before = list(map(tuple, self.conn.execute('SELECT * FROM work_items')))
+        for fetch in (lambda ep: (_ for _ in ()).throw(RuntimeError('offline')),
+                      lambda ep: {'total_count': 1, 'incomplete_results': True, 'items': []}):
+            with self.assertRaises((RuntimeError, ValueError)):
+                work.monitor(self.conn, fetch)
+            self.assertEqual(list(map(tuple, self.conn.execute('SELECT * FROM work_items'))), before)
+
+    def test_explicit_reactivation_from_blocked_wakes_once(self):
+        work.add(self.conn, self.item(9)['html_url'], 'act')
+        fetch = lambda ep: {'total_count': 0, 'incomplete_results': False, 'items': []} if ep.startswith('search/') else self.item(9)
+        self.assertTrue(work.monitor(self.conn, fetch)['wake'])
+        work.set_state(self.conn, 'cryptoadvance/specter-desktop#9', 'blocked', blocker_trigger='maintainer response')
+        self.assertFalse(work.monitor(self.conn, fetch)['wake'])
+        work.set_state(self.conn, 'cryptoadvance/specter-desktop#9', 'active', next_action='review')
+        self.assertTrue(work.monitor(self.conn, fetch)['wake'])
+        self.assertFalse(work.monitor(self.conn, fetch)['wake'])
+
+    def test_failed_later_observation_does_not_partially_update_first(self):
+        work.add(self.conn, self.item(1)['html_url'])
+        work.add(self.conn, self.item(2)['html_url'])
+        def fetch(ep):
+            if ep.startswith('search/'):
+                return {'total_count': 0, 'incomplete_results': False, 'items': []}
+            if ep.endswith('/2'):
+                raise RuntimeError('second read failed')
+            return self.item(1)
+        with self.assertRaises(RuntimeError):
+            work.monitor(self.conn, fetch)
+        self.assertEqual(self.conn.execute('SELECT COUNT(*) FROM work_items WHERE last_check IS NOT NULL').fetchone()[0], 0)
+
+    def test_cli_migrates_existing_db_and_reports_json(self):
+        env = dict(os.environ, ARGUS_DB=str(self.db))
+        result = subprocess.run([sys.executable, str(ROOT / 'bin/argus'), 'work', 'add',
+                                 self.item(4)['html_url'], '--mode', 'watch'], env=env, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        result = subprocess.run([sys.executable, str(ROOT / 'bin/argus'), 'work', 'list'], env=env, text=True, capture_output=True)
+        self.assertEqual(json.loads(result.stdout)[0]['mode'], 'watch')
