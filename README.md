@@ -70,13 +70,17 @@ The independent `work_items` table lives in the same SQLite database as notifica
 argus work add 'https://github.com/cryptoadvance/specter-desktop/issues/42' --mode act
 argus work add 'https://github.com/owner/repo/pull/42' --mode watch
 argus work list
-argus work monitor
+argus work monitor --retry-hours 24
 argus work set 'cryptoadvance/specter-desktop#42' blocked --next-action 'Wait for review' --blocker-trigger 'Review arrives' --recheck-at '2026-12-10T12:00:00Z'
+argus work ack 'cryptoadvance/specter-desktop#42' '["open","2026-12-03T12:00:00Z"]'
 argus work set 'cryptoadvance/specter-desktop#42' active --next-action 'Address review'
 argus work set 'cryptoadvance/specter-desktop#42' done
+argus work remove 'owner/repo#42'  # explicit URLs only; use for invalid/obsolete enrollment
 ```
 
-`monitor` outputs one JSON object. `{"item": null, "wake": false}` means no LLM work; otherwise `item` contains at most one canonical `owner/repo#N`, URL, mode, state, next action, blocker trigger, and fingerprint. `act` wakes once for new work; `watch` establishes a baseline without waking and wakes on subsequent GitHub state/update changes. Blocked items never wake solely because a date is stale; a changed GitHub fingerprint can wake them. `due_at` and `recheck_at` are stored scheduling hints, not standalone wake triggers. Call `monitor` from an external scheduler if desired; Argus does not create one. Failed/incomplete GitHub reads exit nonzero without advancing work observations.
+`monitor` outputs one JSON object. `{"item": null, "wake": false}` means no LLM work; otherwise `item` contains at most one canonical `owner/repo#N`, URL, mode, state, next action, blocker trigger, fingerprint, and attempt number. **After doing the work and recording its action/state, acknowledge the exact emitted fingerprint** with `argus work ack <id> '<fingerprint>'`; the example fingerprint above is illustrative, so copy the actual JSON string from the monitor output. `set blocked` alone does not acknowledge. Until ack, monitor emits the same item and attempt (no per-tick output change); after the configurable interval (default 24 hours), it increments the attempt to re-wake a failed/timed-out agent. If the remote item changes while unacknowledged, the newer fingerprint is delivered after ack. Acknowledgment is explicit, not proof of an external GitHub action; consumers must only call it after recording their work. `set done` intentionally closes an item, and `remove` deletes only explicit enrollment. Assignment-sourced items become done when no longer assigned, preventing stale repeated work.
+
+`act` wakes for new work; `watch` establishes a baseline without waking and wakes on subsequent GitHub state/update changes. Blocked items never wake solely because a date is stale; a changed GitHub fingerprint can wake them. `due_at` and `recheck_at` are stored scheduling hints, not standalone wake triggers. Call `monitor` from an external scheduler if desired; Argus does not create one. Failed/incomplete GitHub reads exit nonzero without advancing work observations. If Hermes cron wakes on any stdout change, the transition from acknowledged work output back to idle may cause one no-op LLM wake; subsequent idle output is deterministic and cheap.
 
 ## Commands
 

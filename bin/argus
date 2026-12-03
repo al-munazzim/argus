@@ -1277,7 +1277,13 @@ def main():
     add_work.add_argument('url')
     add_work.add_argument('--mode', choices=['act', 'watch'], default='act')
     work_sub.add_parser('list', help='List work items as JSON')
-    work_sub.add_parser('monitor', help='Sync assignments and emit at most one wake as JSON')
+    monitor_work = work_sub.add_parser('monitor', help='Sync assignments and emit at most one wake as JSON')
+    monitor_work.add_argument('--retry-hours', type=float, default=24, help='Hours before changing attempt number for unacked work (default 24)')
+    ack_work = work_sub.add_parser('ack', help='Acknowledge work only after recording action/state')
+    ack_work.add_argument('id')
+    ack_work.add_argument('fingerprint')
+    remove_work = work_sub.add_parser('remove', help='Remove an explicit URL work item')
+    remove_work.add_argument('id')
     state_work = work_sub.add_parser('set', help='Update work state and next step')
     state_work.add_argument('id', help='Canonical owner/repo#number')
     state_work.add_argument('state', choices=['active', 'blocked', 'done'])
@@ -1425,7 +1431,14 @@ def main():
             elif args.work_cmd == 'list':
                 print(json.dumps([dict(row) for row in conn.execute('SELECT * FROM work_items ORDER BY id')], sort_keys=True))
             elif args.work_cmd == 'monitor':
-                print(json.dumps(work_queue.monitor(conn), sort_keys=True))
+                from datetime import timedelta
+                print(json.dumps(work_queue.monitor(conn, retry_after=timedelta(hours=args.retry_hours)), sort_keys=True))
+            elif args.work_cmd == 'ack':
+                work_queue.ack(conn, args.id, args.fingerprint)
+                print(json.dumps({'id': args.id, 'acknowledged': True}, sort_keys=True))
+            elif args.work_cmd == 'remove':
+                work_queue.remove(conn, args.id)
+                print(json.dumps({'id': args.id, 'removed': True}, sort_keys=True))
         except (ValueError, sqlite3.Error, subprocess.CalledProcessError, json.JSONDecodeError) as exc:
             print(f'Work queue error: {exc}', file=sys.stderr)
             sys.exit(1)

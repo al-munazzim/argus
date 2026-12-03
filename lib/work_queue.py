@@ -3,7 +3,7 @@ import json
 import re
 import sqlite3
 import subprocess
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from urllib.parse import quote
 
 URL = re.compile(r'https://github\.com/([A-Za-z0-9][A-Za-z0-9-]*)/([A-Za-z0-9_.-]+)/(?:(issues)|(pull))/([1-9][0-9]*)\Z', re.ASCII)
@@ -25,8 +25,15 @@ def migrate(conn):
         state TEXT NOT NULL DEFAULT 'active' CHECK(state IN ('active','blocked','done')),
         next_action TEXT, blocker_trigger TEXT, observed_fingerprint TEXT,
         delivered_fingerprint TEXT, last_check TEXT, due_at TEXT, recheck_at TEXT,
-        pending INTEGER NOT NULL DEFAULT 1 CHECK(pending IN (0,1))
+        pending INTEGER NOT NULL DEFAULT 1 CHECK(pending IN (0,1)),
+        inflight_fingerprint TEXT, inflight_payload TEXT, attempt INTEGER NOT NULL DEFAULT 0,
+        attempted_at TEXT
     )''')
+    columns = {row[1] for row in conn.execute('PRAGMA table_info(work_items)')}
+    for name, declaration in (('inflight_fingerprint', 'TEXT'), ('inflight_payload', 'TEXT'),
+                              ('attempt', 'INTEGER NOT NULL DEFAULT 0'), ('attempted_at', 'TEXT')):
+        if name not in columns:
+            conn.execute(f'ALTER TABLE work_items ADD COLUMN {name} {declaration}')
     conn.commit()
 
 
@@ -54,6 +61,26 @@ def set_state(conn, identity, state, next_action=None, blocker_trigger=None, due
     if not result.rowcount:
         raise ValueError('Work item not found')
     conn.commit()
+
+
+def ack(conn, identity, fp):
+    if not ID.fullmatch(identity) or not isinstance(fp, str):
+        raise ValueError('Invalid identity or fingerprint')
+    with conn:
+        result = conn.execute('''UPDATE work_items SET delivered_fingerprint=?, pending=0,
+            inflight_fingerprint=NULL, inflight_payload=NULL, attempt=0, attempted_at=NULL
+            WHERE id=? AND inflight_fingerprint=?''', (fp, identity, fp))
+        if not result.rowcount:
+            raise ValueError('No matching unacknowledged work item')
+
+
+def remove(conn, identity):
+    if not ID.fullmatch(identity):
+        raise ValueError('Invalid identity')
+    with conn:
+        result = conn.execute("DELETE FROM work_items WHERE id=? AND source='explicit'", (identity,))
+        if not result.rowcount:
+            raise ValueError('Explicit work item not found')
 
 
 def github_get(endpoint):
@@ -103,19 +130,24 @@ def fingerprint(item):
     return json.dumps([item['state'], item['updated_at']], separators=(',', ':'))
 
 
-def monitor(conn, fetch=github_get):
+def monitor(conn, fetch=github_get, now=None, retry_after=timedelta(hours=24)):
     """All remote reads precede any DB writes. One deterministic wake per invocation."""
+    now = now or datetime.now(timezone.utc)
+    if now.tzinfo is None or retry_after <= timedelta(0):
+        raise ValueError('Require timezone-aware now and positive retry interval')
     discovered = discover(fetch)
+    assigned = {canonical(item['html_url']) for item in discovered}
     existing = [dict(row) for row in conn.execute('SELECT * FROM work_items ORDER BY id')]
     by_id = {row['id']: row for row in existing}
     for item in discovered:
         identity = canonical(item['html_url'])
         if identity not in by_id:
             by_id[identity] = dict(id=identity, url=item['html_url'], source='assignment', mode='act',
-                                  state='active', observed_fingerprint=None, delivered_fingerprint=None, pending=1)
+                                  state='active', observed_fingerprint=None, delivered_fingerprint=None, pending=1,
+                                  inflight_fingerprint=None)
     observations = {}
     for identity, row in sorted(by_id.items()):
-        if row['state'] == 'done':
+        if row['state'] == 'done' or (row['source'] == 'assignment' and identity not in assigned):
             continue
         match = URL.fullmatch(row['url'])
         endpoint = f'repos/{match[1]}/{match[2]}/issues/{match[5]}'
@@ -123,22 +155,27 @@ def monitor(conn, fetch=github_get):
         if canonical(item.get('html_url')) != identity:
             raise ValueError('GitHub observation identity mismatch')
         observations[identity] = fingerprint(item)
-    now = datetime.now(timezone.utc).isoformat()
     with conn:
         for item in discovered:
             identity = canonical(item['html_url'])
             conn.execute('INSERT OR IGNORE INTO work_items (id,url,source,mode) VALUES (?,?,?,?)',
                          (identity, item['html_url'], 'assignment', 'act'))
         for identity, fp in observations.items():
-            conn.execute('UPDATE work_items SET observed_fingerprint=?, last_check=? WHERE id=?', (fp, now, identity))
+            conn.execute('UPDATE work_items SET observed_fingerprint=?, last_check=? WHERE id=?', (fp, now.isoformat(), identity))
             row = by_id[identity]
-            if row['observed_fingerprint'] is None and (row['mode'] == 'watch' or row['state'] == 'blocked'):
+            if row['observed_fingerprint'] is None and not row['inflight_fingerprint'] and (row['mode'] == 'watch' or row['state'] == 'blocked'):
                 conn.execute('UPDATE work_items SET delivered_fingerprint=?, pending=0 WHERE id=?', (fp, identity))
+        for identity, row in by_id.items():
+            if row['source'] == 'assignment' and identity not in assigned and row['state'] != 'done':
+                conn.execute("UPDATE work_items SET state='done', pending=0, inflight_fingerprint=NULL, inflight_payload=NULL WHERE id=?", (identity,))
         selected = None
-        for identity, row in sorted(by_id.items()):
+        for identity, row in sorted(by_id.items(), key=lambda pair: (not bool(pair[1]['inflight_fingerprint']), pair[0])):
             fp = observations.get(identity)
             if fp is None:
                 continue
+            if row['inflight_fingerprint']:
+                selected = (identity, row, row['inflight_fingerprint'])
+                break
             changed = row['observed_fingerprint'] is not None and row['delivered_fingerprint'] != fp
             if row['state'] == 'blocked':
                 eligible = changed
@@ -146,14 +183,23 @@ def monitor(conn, fetch=github_get):
                 eligible = changed
             else:
                 eligible = bool(row['pending']) or (changed and row['delivered_fingerprint'] != fp)
-            if eligible and selected is None:
+            if eligible:
                 selected = (identity, row, fp)
+                break
         if selected:
             identity, row, fp = selected
-            conn.execute('UPDATE work_items SET delivered_fingerprint=?, pending=0 WHERE id=?', (fp, identity))
-    if not selected:
-        return {'wake': False, 'item': None}
-    identity, row, fp = selected
-    return {'wake': True, 'item': {'id': identity, 'url': row['url'], 'mode': row['mode'],
-                                  'state': row['state'], 'next_action': row.get('next_action'),
-                                  'blocker_trigger': row.get('blocker_trigger'), 'fingerprint': fp}}
+            if row['inflight_fingerprint']:
+                payload = json.loads(row['inflight_payload'])
+                attempt = row['attempt']
+                if now - datetime.fromisoformat(row['attempted_at']) >= retry_after:
+                    attempt += 1
+                    conn.execute('UPDATE work_items SET attempt=?, attempted_at=? WHERE id=?', (attempt, now.isoformat(), identity))
+            else:
+                attempt = 1
+                payload = {'id': identity, 'url': row['url'], 'mode': row['mode'],
+                           'state': row['state'], 'next_action': row.get('next_action'),
+                           'blocker_trigger': row.get('blocker_trigger'), 'fingerprint': fp}
+                conn.execute('''UPDATE work_items SET inflight_fingerprint=?, inflight_payload=?,
+                    attempt=1, attempted_at=? WHERE id=?''', (fp, json.dumps(payload, sort_keys=True), now.isoformat(), identity))
+            return {'wake': True, 'item': {**payload, 'attempt': attempt}}
+    return {'wake': False, 'item': None}

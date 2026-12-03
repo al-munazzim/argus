@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -75,8 +76,21 @@ class WorkQueueTests(unittest.TestCase):
         fetch = lambda endpoint: {'total_count': 0, 'incomplete_results': False, 'items': []} if endpoint.startswith('search/') else self.item(int(endpoint.rsplit('/', 1)[1]))
         first = work.monitor(self.conn, fetch)
         self.assertEqual(first['item']['id'], 'cryptoadvance/specter-desktop#1')
-        self.assertEqual(work.monitor(self.conn, fetch)['item']['id'], 'cryptoadvance/specter-desktop#2')
+        self.assertEqual(work.monitor(self.conn, fetch), first)
+        work.ack(self.conn, first['item']['id'], first['item']['fingerprint'])
+        second = work.monitor(self.conn, fetch)
+        self.assertEqual(second['item']['id'], 'cryptoadvance/specter-desktop#2')
+        work.ack(self.conn, second['item']['id'], second['item']['fingerprint'])
         self.assertEqual(work.monitor(self.conn, fetch), {'wake': False, 'item': None})
+
+    def test_existing_unacked_item_remains_selected_when_lower_id_arrives(self):
+        work.add(self.conn, self.item(9)['html_url'])
+        fetch = lambda ep: {'total_count': 0, 'incomplete_results': False, 'items': []} if ep.startswith('search/') else self.item(int(ep.rsplit('/', 1)[1]))
+        first = work.monitor(self.conn, fetch)
+        work.add(self.conn, self.item(1)['html_url'])
+        self.assertEqual(work.monitor(self.conn, fetch), first)
+        work.ack(self.conn, first['item']['id'], first['item']['fingerprint'])
+        self.assertEqual(work.monitor(self.conn, fetch)['item']['id'], 'cryptoadvance/specter-desktop#1')
 
     def test_multiple_changes_remain_queued_across_one_item_wakes(self):
         for n in (1, 2):
@@ -89,7 +103,9 @@ class WorkQueueTests(unittest.TestCase):
         self.assertFalse(work.monitor(self.conn, fetch)['wake'])
         current[0] = '2026-01-02T00:00:00Z'
         self.assertEqual(work.monitor(self.conn, fetch)['item']['id'], 'cryptoadvance/specter-desktop#1')
+        work.ack(self.conn, 'cryptoadvance/specter-desktop#1', work.fingerprint(self.item(1, updated=current[0])))
         self.assertEqual(work.monitor(self.conn, fetch)['item']['id'], 'cryptoadvance/specter-desktop#2')
+        work.ack(self.conn, 'cryptoadvance/specter-desktop#2', work.fingerprint(self.item(2, updated=current[0])))
         self.assertFalse(work.monitor(self.conn, fetch)['wake'])
 
     def test_watch_waits_for_change_and_blocked_does_not_wake_when_stale(self):
@@ -99,11 +115,16 @@ class WorkQueueTests(unittest.TestCase):
         fetch = lambda ep: {'total_count': 0, 'incomplete_results': False, 'items': []} if ep.startswith('search/') else current[0]
         self.assertEqual(work.monitor(self.conn, fetch), {'wake': False, 'item': None})
         current[0] = self.item(8, updated='2026-01-02T00:00:00Z')
-        self.assertTrue(work.monitor(self.conn, fetch)['wake'])
+        wake = work.monitor(self.conn, fetch)
+        self.assertTrue(wake['wake'])
         work.set_state(self.conn, 'cryptoadvance/specter-desktop#8', 'blocked', blocker_trigger='review arrives', recheck_at='2000-01-01T00:00:00Z')
+        self.assertTrue(work.monitor(self.conn, fetch)['wake'])
+        work.ack(self.conn, wake['item']['id'], wake['item']['fingerprint'])
         self.assertEqual(work.monitor(self.conn, fetch), {'wake': False, 'item': None})
         current[0] = self.item(8, updated='2026-01-03T00:00:00Z')
-        self.assertTrue(work.monitor(self.conn, fetch)['wake'])
+        wake = work.monitor(self.conn, fetch)
+        self.assertTrue(wake['wake'])
+        work.ack(self.conn, wake['item']['id'], wake['item']['fingerprint'])
         self.assertEqual(work.monitor(self.conn, fetch), {'wake': False, 'item': None})
 
     def test_fetch_error_or_incomplete_search_fails_closed(self):
@@ -118,11 +139,77 @@ class WorkQueueTests(unittest.TestCase):
     def test_explicit_reactivation_from_blocked_wakes_once(self):
         work.add(self.conn, self.item(9)['html_url'], 'act')
         fetch = lambda ep: {'total_count': 0, 'incomplete_results': False, 'items': []} if ep.startswith('search/') else self.item(9)
-        self.assertTrue(work.monitor(self.conn, fetch)['wake'])
+        first = work.monitor(self.conn, fetch)
+        self.assertTrue(first['wake'])
+        work.ack(self.conn, first['item']['id'], first['item']['fingerprint'])
         work.set_state(self.conn, 'cryptoadvance/specter-desktop#9', 'blocked', blocker_trigger='maintainer response')
         self.assertFalse(work.monitor(self.conn, fetch)['wake'])
         work.set_state(self.conn, 'cryptoadvance/specter-desktop#9', 'active', next_action='review')
+        second = work.monitor(self.conn, fetch)
+        self.assertTrue(second['wake'])
+        work.ack(self.conn, second['item']['id'], second['item']['fingerprint'])
+        self.assertFalse(work.monitor(self.conn, fetch)['wake'])
+
+    def test_done_state_can_be_acknowledged_after_recording_completion(self):
+        work.add(self.conn, self.item(9)['html_url'])
+        fetch = lambda ep: {'total_count': 0, 'incomplete_results': False, 'items': []} if ep.startswith('search/') else self.item(9)
+        item = work.monitor(self.conn, fetch)['item']
+        work.set_state(self.conn, item['id'], 'done', next_action='completed')
+        work.ack(self.conn, item['id'], item['fingerprint'])
+        self.assertEqual(work.monitor(self.conn, fetch), {'wake': False, 'item': None})
+
+    def test_unacked_retry_is_stable_until_interval_and_ack_is_exact(self):
+        work.add(self.conn, self.item(4)['html_url'])
+        fetch = lambda ep: {'total_count': 0, 'incomplete_results': False, 'items': []} if ep.startswith('search/') else self.item(4)
+        start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        first = work.monitor(self.conn, fetch, now=start, retry_after=timedelta(hours=24))
+        self.assertEqual(first['item']['attempt'], 1)
+        self.assertEqual(work.monitor(self.conn, fetch, now=start + timedelta(hours=23)), first)
+        with self.assertRaises(ValueError):
+            work.ack(self.conn, first['item']['id'], 'wrong')
+        retry = work.monitor(self.conn, fetch, now=start + timedelta(hours=24))
+        self.assertEqual(retry['item']['attempt'], 2)
+        self.assertEqual(work.monitor(self.conn, fetch, now=start + timedelta(hours=25)), retry)
+        work.ack(self.conn, retry['item']['id'], retry['item']['fingerprint'])
+        self.assertEqual(work.monitor(self.conn, fetch, now=start + timedelta(hours=25)), {'wake': False, 'item': None})
+        with self.assertRaises(ValueError):
+            work.ack(self.conn, retry['item']['id'], retry['item']['fingerprint'])
+
+    def test_change_during_inflight_is_delivered_after_ack(self):
+        work.add(self.conn, self.item(4)['html_url'], 'watch')
+        current = [self.item(4)]
+        fetch = lambda ep: {'total_count': 0, 'incomplete_results': False, 'items': []} if ep.startswith('search/') else current[0]
+        self.assertFalse(work.monitor(self.conn, fetch)['wake'])
+        current[0] = self.item(4, updated='2026-01-02T00:00:00Z')
+        first = work.monitor(self.conn, fetch)
+        current[0] = self.item(4, updated='2026-01-03T00:00:00Z')
+        self.assertEqual(work.monitor(self.conn, fetch), first)
+        work.ack(self.conn, first['item']['id'], first['item']['fingerprint'])
+        second = work.monitor(self.conn, fetch)
+        self.assertNotEqual(second['item']['fingerprint'], first['item']['fingerprint'])
+
+    def test_migrate_old_work_table_adds_delivery_columns(self):
+        legacy = sqlite3.connect(':memory:')
+        legacy.execute('CREATE TABLE work_items (id TEXT PRIMARY KEY, pending INTEGER)')
+        work.migrate(legacy)
+        work.migrate(legacy)
+        columns = {row[1] for row in legacy.execute('PRAGMA table_info(work_items)')}
+        self.assertTrue({'inflight_fingerprint', 'inflight_payload', 'attempt', 'attempted_at'} <= columns)
+        legacy.close()
+
+    def test_explicit_remove_and_assignment_disappearance(self):
+        work.add(self.conn, self.item(3)['html_url'])
+        work.remove(self.conn, 'cryptoadvance/specter-desktop#3')
+        self.assertEqual(self.conn.execute('SELECT COUNT(*) FROM work_items').fetchone()[0], 0)
+        with self.assertRaises(ValueError):
+            work.remove(self.conn, 'cryptoadvance/specter-desktop#3')
+        assigned = [self.item(5)]
+        def fetch(ep):
+            return {'total_count': len(assigned), 'incomplete_results': False, 'items': assigned} if ep.startswith('search/') else self.item(5)
         self.assertTrue(work.monitor(self.conn, fetch)['wake'])
+        assigned.clear()
+        self.assertFalse(work.monitor(self.conn, fetch)['wake'])
+        self.assertEqual(self.conn.execute("SELECT state FROM work_items WHERE id='cryptoadvance/specter-desktop#5'").fetchone()[0], 'done')
         self.assertFalse(work.monitor(self.conn, fetch)['wake'])
 
     def test_failed_later_observation_does_not_partially_update_first(self):
@@ -145,3 +232,21 @@ class WorkQueueTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         result = subprocess.run([sys.executable, str(ROOT / 'bin/argus'), 'work', 'list'], env=env, text=True, capture_output=True)
         self.assertEqual(json.loads(result.stdout)[0]['mode'], 'watch')
+
+    def test_cli_ack_and_remove(self):
+        url = self.item(6)['html_url']
+        work.add(self.conn, url)
+        fetch = lambda ep: {'total_count': 0, 'incomplete_results': False, 'items': []} if ep.startswith('search/') else self.item(6)
+        emitted = work.monitor(self.conn, fetch)['item']
+        env = dict(os.environ, ARGUS_DB=str(self.db))
+        def cli(*args):
+            return subprocess.run([sys.executable, str(ROOT / 'bin/argus'), 'work', *args], env=env, text=True, capture_output=True)
+        bad = cli('ack', emitted['id'], 'wrong')
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertEqual(self.conn.execute('SELECT pending FROM work_items WHERE id=?', (emitted['id'],)).fetchone()[0], 1)
+        ok = cli('ack', emitted['id'], emitted['fingerprint'])
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertEqual(self.conn.execute('SELECT delivered_fingerprint FROM work_items WHERE id=?', (emitted['id'],)).fetchone()[0], emitted['fingerprint'])
+        gone = cli('remove', emitted['id'])
+        self.assertEqual(gone.returncode, 0, gone.stderr)
+        self.assertEqual(self.conn.execute('SELECT COUNT(*) FROM work_items').fetchone()[0], 0)

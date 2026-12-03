@@ -38,7 +38,11 @@ CREATE TABLE IF NOT EXISTS work_items (
     last_check TEXT,
     due_at TEXT,
     recheck_at TEXT,
-    pending INTEGER NOT NULL DEFAULT 1 CHECK(pending IN (0,1))
+    pending INTEGER NOT NULL DEFAULT 1 CHECK(pending IN (0,1)),
+    inflight_fingerprint TEXT,
+    inflight_payload TEXT,
+    attempt INTEGER NOT NULL DEFAULT 0,
+    attempted_at TEXT
 );
 
 -- GitHub notifications
