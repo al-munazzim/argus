@@ -54,7 +54,9 @@ def set_state(conn, identity, state, next_action=None, blocker_trigger=None, due
         raise ValueError('Blocked work needs a blocker trigger')
     for value in (due_at, recheck_at):
         if value is not None:
-            datetime.fromisoformat(value.replace('Z', '+00:00'))
+            parsed = datetime.fromisoformat(value.replace('Z', '+00:00'))
+            if parsed.tzinfo is None:
+                raise ValueError('Require timezone-aware scheduling time')
     result = conn.execute('''UPDATE work_items SET state=?, next_action=?, blocker_trigger=?, due_at=?, recheck_at=?,
                              pending=CASE WHEN ?='active' AND (state!='active' OR
                                COALESCE(next_action,'')!=COALESCE(?,'') ) THEN 1 ELSE pending END WHERE id=?''',
@@ -68,9 +70,14 @@ def ack(conn, identity, fp):
     if not ID.fullmatch(identity) or not isinstance(fp, str):
         raise ValueError('Invalid identity or fingerprint')
     with conn:
+        row = conn.execute('SELECT inflight_payload FROM work_items WHERE id=? AND inflight_fingerprint=?', (identity, fp)).fetchone()
+        if row is None:
+            raise ValueError('No matching unacknowledged work item')
+        due_ack = bool(json.loads(row[0]).get('recheck_due'))
         result = conn.execute('''UPDATE work_items SET delivered_fingerprint=?, pending=0,
-            inflight_fingerprint=NULL, inflight_payload=NULL, attempt=0, attempted_at=NULL
-            WHERE id=? AND inflight_fingerprint=?''', (fp, identity, fp))
+            inflight_fingerprint=NULL, inflight_payload=NULL, attempt=0, attempted_at=NULL,
+            recheck_at=CASE WHEN ? THEN NULL ELSE recheck_at END
+            WHERE id=? AND inflight_fingerprint=?''', (fp, due_ack, identity, fp))
         if not result.rowcount:
             raise ValueError('No matching unacknowledged work item')
 
@@ -181,7 +188,8 @@ def monitor(conn, fetch=github_get, now=None, retry_after=timedelta(hours=24)):
                 break
             changed = row['observed_fingerprint'] is not None and row['delivered_fingerprint'] != fp
             if row['state'] == 'blocked':
-                eligible = changed
+                eligible = changed or (row.get('recheck_at') is not None and
+                    now >= datetime.fromisoformat(row['recheck_at'].replace('Z', '+00:00')))
             elif row['mode'] == 'watch':
                 eligible = changed
             else:
@@ -202,7 +210,9 @@ def monitor(conn, fetch=github_get, now=None, retry_after=timedelta(hours=24)):
                 attempt = 1
                 payload = {'id': identity, 'url': row['url'], 'mode': row['mode'],
                            'state': row['state'], 'next_action': row.get('next_action'),
-                           'blocker_trigger': row.get('blocker_trigger'), 'fingerprint': fp}
+                           'blocker_trigger': row.get('blocker_trigger'), 'fingerprint': fp,
+                           'recheck_due': (row['state'] == 'blocked' and row.get('recheck_at') is not None and
+                              now >= datetime.fromisoformat(row['recheck_at'].replace('Z', '+00:00')))}
                 conn.execute('''UPDATE work_items SET inflight_fingerprint=?, inflight_payload=?,
                     attempt=1, attempted_at=? WHERE id=?''', (fp, json.dumps(payload, sort_keys=True), now.isoformat(), identity))
             return {'wake': True, 'item': {**payload, 'attempt': attempt}}

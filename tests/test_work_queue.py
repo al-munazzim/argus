@@ -116,7 +116,7 @@ class WorkQueueTests(unittest.TestCase):
         current[0] = self.item(8, updated='2026-01-02T00:00:00Z')
         wake = work.monitor(self.conn, fetch)
         self.assertTrue(wake['wake'])
-        work.set_state(self.conn, 'cryptoadvance/specter-desktop#8', 'blocked', blocker_trigger='review arrives', recheck_at='2000-01-01T00:00:00Z')
+        work.set_state(self.conn, 'cryptoadvance/specter-desktop#8', 'blocked', blocker_trigger='review arrives', recheck_at='2999-01-01T00:00:00Z')
         self.assertFalse(work.monitor(self.conn, fetch)['wake'])
         work.ack(self.conn, wake['item']['id'], wake['item']['fingerprint'])
         self.assertEqual(work.monitor(self.conn, fetch), {'wake': False, 'item': None})
@@ -240,6 +240,21 @@ class WorkQueueTests(unittest.TestCase):
         fetch = lambda ep: {'total_count': 0, 'incomplete_results': False, 'items': []} if ep.startswith('search/') else self.item(int(ep.rsplit('/', 1)[1]))
         self.assertEqual(work.monitor(self.conn, fetch, now=start)['item']['id'], 'cryptoadvance/specter-desktop#12')
         self.assertEqual(work.monitor(self.conn, fetch, now=start + timedelta(hours=1))['item']['id'], 'cryptoadvance/specter-desktop#13')
+
+    def test_blocked_item_wakes_once_on_due_recheck(self):
+        work.add(self.conn, self.item(14)['html_url'], 'act')
+        fetch = lambda ep: {'total_count': 0, 'incomplete_results': False, 'items': []} if ep.startswith('search/') else self.item(14)
+        start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        first = work.monitor(self.conn, fetch, now=start)
+        work.set_state(self.conn, first['item']['id'], 'blocked', blocker_trigger='review arrives', recheck_at='2026-01-08T00:00:00Z')
+        work.ack(self.conn, first['item']['id'], first['item']['fingerprint'])
+        self.assertFalse(work.monitor(self.conn, fetch, now=start + timedelta(days=6))['wake'])
+        due = work.monitor(self.conn, fetch, now=start + timedelta(days=7))
+        self.assertTrue(due['wake'])
+        self.assertEqual(due['item']['state'], 'blocked')
+        work.ack(self.conn, due['item']['id'], due['item']['fingerprint'])
+        self.assertFalse(work.monitor(self.conn, fetch, now=start + timedelta(days=8))['wake'])
+        self.assertIsNone(self.conn.execute('SELECT recheck_at FROM work_items').fetchone()[0])
 
     def test_failed_later_observation_does_not_partially_update_first(self):
         work.add(self.conn, self.item(1)['html_url'])
