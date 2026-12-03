@@ -177,6 +177,37 @@ systemctl status argus   # Check status
 journalctl -u argus -f   # View logs
 ```
 
+## Deployment on the agent host
+
+The installed CLI at `/usr/local/bin/argus` points into `/opt/argus`. The database
+at `~/.argus/argus.db` is separate from the code. The Argus dashboard is a
+separate systemd unit; scheduled notification triage is managed by the agent's
+scheduler, not by the dashboard service.
+
+To deploy a **reviewed and merged** change on the agent host:
+
+```bash
+git clone https://github.com/al-munazzim/argus.git ~/argus-deploy
+cd ~/argus-deploy
+sudo -n python3 scripts/deploy.py
+```
+
+For subsequent deployments, `git -C ~/argus-deploy pull --ff-only` before the
+same deploy command. The script refuses a dirty checkout or a commit different
+from `origin/main`, runs all tests against the staged files, swaps the code,
+restarts `argus-dashboard.service`, and checks the CLI and local HTTP dashboard.
+On failure it restores the prior code and restarts the service. It records the
+SHA in `/opt/argus/.deploy-commit`; `/opt/argus.previous` retains the last
+version. Inspect and remove that backup before the next release. **Never copy
+`main` directly over a locally modified `/opt/argus`**: the dashboard and
+Datasette must stay bound to loopback; remote access requires an authenticated
+proxy. The legacy `scripts/install.sh` assumes `/opt/argus` is a Git checkout
+and is not an update procedure for archive installations.
+
+After deployment verify `argus version`, `argus status`, the dashboard locally,
+and an actual scheduled notification-triage run. Deployment of the CLI does not
+by itself create or update agent cron jobs.
+
 ## License
 
 MIT
