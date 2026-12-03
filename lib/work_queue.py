@@ -56,8 +56,9 @@ def set_state(conn, identity, state, next_action=None, blocker_trigger=None, due
         if value is not None:
             datetime.fromisoformat(value.replace('Z', '+00:00'))
     result = conn.execute('''UPDATE work_items SET state=?, next_action=?, blocker_trigger=?, due_at=?, recheck_at=?,
-                             pending=CASE WHEN ?='active' AND state!='active' THEN 1 ELSE pending END WHERE id=?''',
-                          (state, next_action, blocker_trigger, due_at, recheck_at, state, identity))
+                             pending=CASE WHEN ?='active' AND (state!='active' OR
+                               COALESCE(next_action,'')!=COALESCE(?,'') ) THEN 1 ELSE pending END WHERE id=?''',
+                          (state, next_action, blocker_trigger, due_at, recheck_at, state, next_action, identity))
     if not result.rowcount:
         raise ValueError('Work item not found')
     conn.commit()
@@ -174,6 +175,8 @@ def monitor(conn, fetch=github_get, now=None, retry_after=timedelta(hours=24)):
             if fp is None:
                 continue
             if row['inflight_fingerprint']:
+                if now - datetime.fromisoformat(row['attempted_at']) < retry_after:
+                    continue
                 selected = (identity, row, row['inflight_fingerprint'])
                 break
             changed = row['observed_fingerprint'] is not None and row['delivered_fingerprint'] != fp
@@ -191,9 +194,10 @@ def monitor(conn, fetch=github_get, now=None, retry_after=timedelta(hours=24)):
             if row['inflight_fingerprint']:
                 payload = json.loads(row['inflight_payload'])
                 attempt = row['attempt']
-                if now - datetime.fromisoformat(row['attempted_at']) >= retry_after:
-                    attempt += 1
-                    conn.execute('UPDATE work_items SET attempt=?, attempted_at=? WHERE id=?', (attempt, now.isoformat(), identity))
+                if now - datetime.fromisoformat(row['attempted_at']) < retry_after:
+                    return {'wake': False, 'item': None}
+                attempt += 1
+                conn.execute('UPDATE work_items SET attempt=?, attempted_at=? WHERE id=?', (attempt, now.isoformat(), identity))
             else:
                 attempt = 1
                 payload = {'id': identity, 'url': row['url'], 'mode': row['mode'],

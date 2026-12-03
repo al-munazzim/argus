@@ -76,21 +76,20 @@ class WorkQueueTests(unittest.TestCase):
         fetch = lambda endpoint: {'total_count': 0, 'incomplete_results': False, 'items': []} if endpoint.startswith('search/') else self.item(int(endpoint.rsplit('/', 1)[1]))
         first = work.monitor(self.conn, fetch)
         self.assertEqual(first['item']['id'], 'cryptoadvance/specter-desktop#1')
-        self.assertEqual(work.monitor(self.conn, fetch), first)
-        work.ack(self.conn, first['item']['id'], first['item']['fingerprint'])
         second = work.monitor(self.conn, fetch)
         self.assertEqual(second['item']['id'], 'cryptoadvance/specter-desktop#2')
+        work.ack(self.conn, first['item']['id'], first['item']['fingerprint'])
         work.ack(self.conn, second['item']['id'], second['item']['fingerprint'])
         self.assertEqual(work.monitor(self.conn, fetch), {'wake': False, 'item': None})
 
-    def test_existing_unacked_item_remains_selected_when_lower_id_arrives(self):
+    def test_existing_unacked_item_does_not_block_lower_id(self):
         work.add(self.conn, self.item(9)['html_url'])
         fetch = lambda ep: {'total_count': 0, 'incomplete_results': False, 'items': []} if ep.startswith('search/') else self.item(int(ep.rsplit('/', 1)[1]))
         first = work.monitor(self.conn, fetch)
         work.add(self.conn, self.item(1)['html_url'])
-        self.assertEqual(work.monitor(self.conn, fetch), first)
-        work.ack(self.conn, first['item']['id'], first['item']['fingerprint'])
         self.assertEqual(work.monitor(self.conn, fetch)['item']['id'], 'cryptoadvance/specter-desktop#1')
+        work.ack(self.conn, first['item']['id'], first['item']['fingerprint'])
+        self.assertFalse(work.monitor(self.conn, fetch)['wake'])
 
     def test_multiple_changes_remain_queued_across_one_item_wakes(self):
         for n in (1, 2):
@@ -118,7 +117,7 @@ class WorkQueueTests(unittest.TestCase):
         wake = work.monitor(self.conn, fetch)
         self.assertTrue(wake['wake'])
         work.set_state(self.conn, 'cryptoadvance/specter-desktop#8', 'blocked', blocker_trigger='review arrives', recheck_at='2000-01-01T00:00:00Z')
-        self.assertTrue(work.monitor(self.conn, fetch)['wake'])
+        self.assertFalse(work.monitor(self.conn, fetch)['wake'])
         work.ack(self.conn, wake['item']['id'], wake['item']['fingerprint'])
         self.assertEqual(work.monitor(self.conn, fetch), {'wake': False, 'item': None})
         current[0] = self.item(8, updated='2026-01-03T00:00:00Z')
@@ -164,12 +163,12 @@ class WorkQueueTests(unittest.TestCase):
         start = datetime(2026, 1, 1, tzinfo=timezone.utc)
         first = work.monitor(self.conn, fetch, now=start, retry_after=timedelta(hours=24))
         self.assertEqual(first['item']['attempt'], 1)
-        self.assertEqual(work.monitor(self.conn, fetch, now=start + timedelta(hours=23)), first)
+        self.assertEqual(work.monitor(self.conn, fetch, now=start + timedelta(hours=23)), {'wake': False, 'item': None})
         with self.assertRaises(ValueError):
             work.ack(self.conn, first['item']['id'], 'wrong')
         retry = work.monitor(self.conn, fetch, now=start + timedelta(hours=24))
         self.assertEqual(retry['item']['attempt'], 2)
-        self.assertEqual(work.monitor(self.conn, fetch, now=start + timedelta(hours=25)), retry)
+        self.assertEqual(work.monitor(self.conn, fetch, now=start + timedelta(hours=25)), {'wake': False, 'item': None})
         work.ack(self.conn, retry['item']['id'], retry['item']['fingerprint'])
         self.assertEqual(work.monitor(self.conn, fetch, now=start + timedelta(hours=25)), {'wake': False, 'item': None})
         with self.assertRaises(ValueError):
@@ -183,7 +182,7 @@ class WorkQueueTests(unittest.TestCase):
         current[0] = self.item(4, updated='2026-01-02T00:00:00Z')
         first = work.monitor(self.conn, fetch)
         current[0] = self.item(4, updated='2026-01-03T00:00:00Z')
-        self.assertEqual(work.monitor(self.conn, fetch), first)
+        self.assertEqual(work.monitor(self.conn, fetch), {'wake': False, 'item': None})
         work.ack(self.conn, first['item']['id'], first['item']['fingerprint'])
         second = work.monitor(self.conn, fetch)
         self.assertNotEqual(second['item']['fingerprint'], first['item']['fingerprint'])
@@ -211,6 +210,36 @@ class WorkQueueTests(unittest.TestCase):
         self.assertFalse(work.monitor(self.conn, fetch)['wake'])
         self.assertEqual(self.conn.execute("SELECT state FROM work_items WHERE id='cryptoadvance/specter-desktop#5'").fetchone()[0], 'done')
         self.assertFalse(work.monitor(self.conn, fetch)['wake'])
+
+    def test_ack_then_new_active_step_wakes_again_once(self):
+        work.add(self.conn, self.item(10)['html_url'], 'act')
+        fetch = lambda ep: {'total_count': 0, 'incomplete_results': False, 'items': []} if ep.startswith('search/') else self.item(10)
+        first = work.monitor(self.conn, fetch)
+        work.ack(self.conn, first['item']['id'], first['item']['fingerprint'])
+        work.set_state(self.conn, first['item']['id'], 'active', next_action='Compare two Windows builds')
+        second = work.monitor(self.conn, fetch)
+        self.assertTrue(second['wake'])
+        self.assertEqual(second['item']['next_action'], 'Compare two Windows builds')
+        work.ack(self.conn, second['item']['id'], second['item']['fingerprint'])
+        self.assertFalse(work.monitor(self.conn, fetch)['wake'])
+
+    def test_unacked_inflight_is_silent_before_retry(self):
+        work.add(self.conn, self.item(11)['html_url'], 'act')
+        start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        fetch = lambda ep: {'total_count': 0, 'incomplete_results': False, 'items': []} if ep.startswith('search/') else self.item(11)
+        self.assertTrue(work.monitor(self.conn, fetch, now=start)['wake'])
+        self.assertEqual(work.monitor(self.conn, fetch, now=start + timedelta(hours=1)), {'wake': False, 'item': None})
+        retry = work.monitor(self.conn, fetch, now=start + timedelta(hours=24))
+        self.assertTrue(retry['wake'])
+        self.assertEqual(retry['item']['attempt'], 2)
+
+    def test_unacked_item_does_not_starve_other_ready_item(self):
+        work.add(self.conn, self.item(12)['html_url'], 'act')
+        work.add(self.conn, self.item(13)['html_url'], 'act')
+        start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        fetch = lambda ep: {'total_count': 0, 'incomplete_results': False, 'items': []} if ep.startswith('search/') else self.item(int(ep.rsplit('/', 1)[1]))
+        self.assertEqual(work.monitor(self.conn, fetch, now=start)['item']['id'], 'cryptoadvance/specter-desktop#12')
+        self.assertEqual(work.monitor(self.conn, fetch, now=start + timedelta(hours=1))['item']['id'], 'cryptoadvance/specter-desktop#13')
 
     def test_failed_later_observation_does_not_partially_update_first(self):
         work.add(self.conn, self.item(1)['html_url'])
