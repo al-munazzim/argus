@@ -1,14 +1,17 @@
 """Independent, read-only-on-GitHub proactive work queue."""
 import json
+import fcntl
+import os
 import re
 import sqlite3
 import subprocess
+import tempfile
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote
 
 URL = re.compile(r'https://github\.com/([A-Za-z0-9][A-Za-z0-9-]*)/([A-Za-z0-9_.-]+)/(?:(issues)|(pull))/([1-9][0-9]*)\Z', re.ASCII)
-DEFAULT_REPOS = ('cryptoadvance/specter-desktop',)
 REPOS_FILE = Path.home() / '.argus' / 'work-repos.json'
 REPO = re.compile(r'[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+\Z', re.ASCII)
 ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+#[1-9][0-9]*\Z', re.ASCII)
@@ -17,7 +20,9 @@ ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+#[1-9][0-9]*\Z', re.AS
 def watched_repos():
     """Strict allowlist; a broken config must not silently retire assigned work."""
     if not REPOS_FILE.exists():
-        return DEFAULT_REPOS
+        raise ValueError(f'Missing {REPOS_FILE}: configure work repositories before monitoring')
+    if REPOS_FILE.stat().st_mode & 0o022:
+        raise ValueError(f'Unsafe permissions on {REPOS_FILE}: group/other must not write')
     data = json.loads(REPOS_FILE.read_text())
     if (not isinstance(data, dict) or set(data) != {'repos'} or
             not isinstance(data['repos'], list) or not 1 <= len(data['repos']) <= 10 or
@@ -26,6 +31,60 @@ def watched_repos():
             len(set(data['repos'])) != len(data['repos'])):
         raise ValueError('Invalid work-repos.json: expected 1-10 unique lowercase owner/repo entries')
     return tuple(data['repos'])
+
+
+@contextmanager
+def _repo_lock():
+    REPOS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(REPOS_FILE) + '.lock', os.O_CREAT | os.O_RDWR, 0o600)
+    with os.fdopen(fd, 'r+') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def _write_repos(repos):
+    if not 1 <= len(repos) <= 10:
+        raise ValueError('Work repository count must be between 1 and 10')
+    fd, path = tempfile.mkstemp(prefix='.work-repos-', dir=REPOS_FILE.parent)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, 'w') as stream:
+            json.dump({'repos': repos}, stream)
+            stream.write('\n')
+        os.replace(path, REPOS_FILE)
+    finally:
+        if os.path.exists(path):
+            os.unlink(path)
+
+
+def add_work_repo(repo, fetch=None):
+    """Enroll an accessible GitHub repo, without touching notification subscriptions."""
+    if not isinstance(repo, str) or not REPO.fullmatch(repo) or repo != repo.lower():
+        raise ValueError('Expected lowercase owner/repo')
+    with _repo_lock():
+        repos = list(watched_repos()) if REPOS_FILE.exists() else []
+        if repo in repos:
+            return False
+        if len(repos) >= 10:
+            raise ValueError('Work repository limit reached')
+        remote = (fetch or github_get)(f'repos/{repo}')
+        if (not isinstance(remote, dict) or not isinstance(remote.get('full_name'), str)
+                or remote['full_name'].lower() != repo):
+            raise ValueError('GitHub repo identity mismatch')
+        _write_repos([*repos, repo])
+        return True
+
+
+def remove_work_repo(repo):
+    """Remove a work-discovery repo, retaining at least one configured repo."""
+    if not isinstance(repo, str) or not REPO.fullmatch(repo) or repo != repo.lower():
+        raise ValueError('Expected lowercase owner/repo')
+    with _repo_lock():
+        repos = list(watched_repos())
+        if repo not in repos:
+            return False
+        _write_repos([item for item in repos if item != repo])
+        return True
 
 
 def canonical(url):

@@ -1291,6 +1291,13 @@ def main():
     state_work.add_argument('--blocker-trigger')
     state_work.add_argument('--due-at', help='ISO-8601 datetime')
     state_work.add_argument('--recheck-at', help='ISO-8601 datetime')
+    work_repo = work_sub.add_parser('repo', help='Configure repositories for proactive assignment discovery')
+    work_repo_sub = work_repo.add_subparsers(dest='work_repo_cmd', required=True)
+    work_repo_sub.add_parser('list', help='List work-discovery repositories')
+    work_repo_add = work_repo_sub.add_parser('add', help='Add accessible GitHub repo to work discovery')
+    work_repo_add.add_argument('repo', help='Lowercase owner/repo')
+    work_repo_remove = work_repo_sub.add_parser('remove', help='Remove repo (assignment items become done on next monitor)')
+    work_repo_remove.add_argument('repo', help='Lowercase owner/repo')
     
     # Repo commands
     repo_parser = subparsers.add_parser("repo", help="Repository watching")
@@ -1439,7 +1446,16 @@ def main():
             elif args.work_cmd == 'remove':
                 work_queue.remove(conn, args.id)
                 print(json.dumps({'id': args.id, 'removed': True}, sort_keys=True))
-        except (ValueError, sqlite3.Error, subprocess.CalledProcessError, json.JSONDecodeError) as exc:
+            elif args.work_cmd == 'repo':
+                if args.work_repo_cmd == 'list':
+                    print(json.dumps({'repos': work_queue.watched_repos()}, sort_keys=True))
+                elif args.work_repo_cmd == 'add':
+                    created = work_queue.add_work_repo(args.repo)
+                    print(json.dumps({'repo': args.repo, 'created': created}, sort_keys=True))
+                elif args.work_repo_cmd == 'remove':
+                    removed = work_queue.remove_work_repo(args.repo)
+                    print(json.dumps({'repo': args.repo, 'removed': removed}, sort_keys=True))
+        except (ValueError, OSError, sqlite3.Error, subprocess.CalledProcessError, json.JSONDecodeError) as exc:
             print(f'Work queue error: {exc}', file=sys.stderr)
             sys.exit(1)
         finally:

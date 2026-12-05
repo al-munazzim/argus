@@ -20,6 +20,8 @@ class WorkQueueTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.repo_file = patch.object(work, 'REPOS_FILE', Path(self.tmp.name) / 'work-repos.json')
         self.repo_file.start()
+        work.REPOS_FILE.write_text(json.dumps({'repos': ['cryptoadvance/specter-desktop']}))
+        work.REPOS_FILE.chmod(0o600)
         self.db = Path(self.tmp.name) / 'argus.db'
         self.conn = sqlite3.connect(self.db)
         self.conn.row_factory = sqlite3.Row
@@ -73,6 +75,78 @@ class WorkQueueTests(unittest.TestCase):
         self.assertEqual(work.discover(fetch), [self.item(1), self.item(2)])
         self.assertEqual(len(calls), 2)
         self.assertTrue(all('assignee%3Aal-munazzim' in c for c in calls))
+
+    def test_work_repo_cli_helpers_add_remove_and_preserve_config(self):
+        repo = 'al-munazzim/specterext-realized-price'
+        self.assertTrue(work.add_work_repo(repo, fetch=lambda ep: {'full_name': repo}))
+        self.assertEqual(work.watched_repos(), ('cryptoadvance/specter-desktop', repo))
+        self.assertFalse(work.add_work_repo(repo, fetch=lambda ep: (_ for _ in ()).throw(AssertionError())))
+        self.assertTrue(work.remove_work_repo(repo))
+        self.assertEqual(work.watched_repos(), ('cryptoadvance/specter-desktop',))
+        with self.assertRaises(ValueError):
+            work.remove_work_repo('cryptoadvance/specter-desktop')
+        self.assertEqual(work.watched_repos(), ('cryptoadvance/specter-desktop',))
+
+    def test_work_repo_add_rejects_malformed_provider_identity(self):
+        repo = 'al-munazzim/specterext-realized-price'
+        before = work.REPOS_FILE.read_text()
+        with self.assertRaises(ValueError):
+            work.add_work_repo(repo, fetch=lambda ep: {'full_name': 42})
+        self.assertEqual(work.REPOS_FILE.read_text(), before)
+
+    def test_work_repo_cli_bootstraps_config_atomically(self):
+        home = Path(self.tmp.name) / 'home'
+        fake_bin = Path(self.tmp.name) / 'bin'
+        fake_bin.mkdir()
+        gh = fake_bin / 'gh'
+        gh.write_text('#!/usr/bin/env python3\nimport json,sys\nprint(json.dumps({"full_name":sys.argv[-1].removeprefix("repos/")}))\n')
+        gh.chmod(0o700)
+        env = dict(os.environ, HOME=str(home), ARGUS_DB=str(self.db), PATH=str(fake_bin) + ':' + os.environ['PATH'])
+        def cli(*args):
+            return subprocess.run([sys.executable, str(ROOT / 'bin/argus'), 'work', 'repo', *args],
+                                  env=env, text=True, capture_output=True)
+        self.assertNotEqual(cli('list').returncode, 0)
+        repo = 'al-munazzim/specterext-realized-price'
+        result = cli('add', repo)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(json.loads(result.stdout)['created'])
+        config = home / '.argus' / 'work-repos.json'
+        self.assertEqual(json.loads(config.read_text())['repos'], [repo])
+        self.assertEqual(config.stat().st_mode & 0o777, 0o600)
+        self.assertFalse(json.loads(cli('add', repo).stdout)['created'])
+        self.assertNotEqual(cli('remove', repo).returncode, 0)
+        self.assertNotEqual(cli('add', 'Bad/Repo').returncode, 0)
+        self.assertEqual(json.loads(cli('list').stdout)['repos'], [repo])
+
+    def test_work_repo_cli_list_and_remove_use_profile_config(self):
+        home = Path(self.tmp.name) / 'home'
+        config = home / '.argus' / 'work-repos.json'
+        config.parent.mkdir(parents=True)
+        config.write_text(json.dumps({'repos': ['cryptoadvance/specter-desktop',
+                                                'al-munazzim/specterext-realized-price']}))
+        config.chmod(0o600)
+        env = dict(os.environ, HOME=str(home), ARGUS_DB=str(self.db))
+        def cli(*args):
+            return subprocess.run([sys.executable, str(ROOT / 'bin/argus'), 'work', 'repo', *args],
+                                  env=env, text=True, capture_output=True)
+        listed = cli('list')
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        self.assertEqual(json.loads(listed.stdout)['repos'], json.loads(config.read_text())['repos'])
+        removed = cli('remove', 'al-munazzim/specterext-realized-price')
+        self.assertEqual(removed.returncode, 0, removed.stderr)
+        self.assertEqual(json.loads(config.read_text())['repos'], ['cryptoadvance/specter-desktop'])
+        self.assertNotEqual(cli('remove', 'cryptoadvance/specter-desktop').returncode, 0)
+        self.assertEqual(json.loads(config.read_text())['repos'], ['cryptoadvance/specter-desktop'])
+
+    def test_group_writable_repo_config_is_rejected(self):
+        work.REPOS_FILE.chmod(0o664)
+        with self.assertRaises(ValueError):
+            work.watched_repos()
+
+    def test_missing_repo_config_fails_closed(self):
+        work.REPOS_FILE.unlink(missing_ok=True)
+        with self.assertRaisesRegex(ValueError, 'work-repos.json'):
+            work.watched_repos()
 
     def test_configured_repo_discovery_pages_and_isolated_counts(self):
         work.REPOS_FILE.write_text(json.dumps({'repos': [

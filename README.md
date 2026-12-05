@@ -64,9 +64,12 @@ make test
 
 ## Proactive work queue
 
-The independent `work_items` table lives in the same SQLite database as notifications; it does not alter notification triage. The first `work` command migrates existing databases in place. GitHub discovery is read-only and restricted to open issues/PRs assigned to `al-munazzim` in the repositories listed in `~/.argus/work-repos.json` (a JSON object with a `repos` array of 1–10 lowercase `owner/repo` entries). If the file is absent, only `cryptoadvance/specter-desktop` is searched. Keep that repo in the list when adding others: removing a repo marks its assignment-sourced work done. Invalid configuration or an incomplete GitHub search fails closed without advancing the queue. This allowlist is separate from `argus repo watch`, which controls notifications. Explicit URLs may point to other GitHub repositories. Only exact issue/PR URLs are accepted. No issues, comments, assignments, or PRs are created by this command.
+The independent `work_items` table lives in the same SQLite database as notifications; it does not alter notification triage. The first `work` command migrates existing databases in place. GitHub discovery is read-only and restricted to open issues/PRs assigned to `al-munazzim` in the repositories listed in `~/.argus/work-repos.json` (a JSON object with a `repos` array of 1–10 lowercase `owner/repo` entries). There is **no implicit repository**: initialize the config with `argus work repo add owner/repo` before running the monitor, or migrate an existing JSON allowlist unchanged. Missing/invalid configuration or an incomplete GitHub search fails closed without advancing the queue. Removing a repo marks its assignment-sourced work done on the next monitor run; inspect the queue before removal. This allowlist is separate from `argus repo watch`, which controls GitHub notification subscriptions. Explicit URLs may point to other GitHub repositories. Only exact issue/PR URLs are accepted. No issues, comments, assignments, or PRs are created by this command.
 
 ```sh
+argus work repo list                  # independent proactive repo allowlist
+argus work repo add owner/repo        # validates GitHub access, writes JSON atomically
+argus work repo remove owner/repo     # cannot remove the final repo
 argus work add 'https://github.com/cryptoadvance/specter-desktop/issues/42' --mode act
 argus work add 'https://github.com/owner/repo/pull/42' --mode watch
 argus work list
