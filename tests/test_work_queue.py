@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'lib'))
@@ -17,6 +18,8 @@ import work_queue as work
 class WorkQueueTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
+        self.repo_file = patch.object(work, 'REPOS_FILE', Path(self.tmp.name) / 'work-repos.json')
+        self.repo_file.start()
         self.db = Path(self.tmp.name) / 'argus.db'
         self.conn = sqlite3.connect(self.db)
         self.conn.row_factory = sqlite3.Row
@@ -27,6 +30,7 @@ class WorkQueueTests(unittest.TestCase):
 
     def tearDown(self):
         self.conn.close()
+        self.repo_file.stop()
         self.tmp.cleanup()
 
     def item(self, number, kind='issues', updated='2026-01-01T00:00:00Z'):
@@ -69,6 +73,60 @@ class WorkQueueTests(unittest.TestCase):
         self.assertEqual(work.discover(fetch), [self.item(1), self.item(2)])
         self.assertEqual(len(calls), 2)
         self.assertTrue(all('assignee%3Aal-munazzim' in c for c in calls))
+
+    def test_configured_repo_discovery_pages_and_isolated_counts(self):
+        work.REPOS_FILE.write_text(json.dumps({'repos': [
+            'cryptoadvance/specter-desktop', 'al-munazzim/specterext-realized-price']}))
+        other = dict(self.item(1, kind='pull'),
+                     html_url='https://github.com/al-munazzim/specterext-realized-price/pull/1')
+        calls = []
+        def fetch(ep):
+            calls.append(ep)
+            if 'repo%3Acryptoadvance' in ep:
+                return {'total_count': 2, 'incomplete_results': False,
+                        'items': [self.item(2)] if '&page=1' in ep else [self.item(1)]}
+            return {'total_count': 1, 'incomplete_results': False, 'items': [other]}
+        self.assertEqual(work.discover(fetch), [other, self.item(1), self.item(2)])
+        self.assertEqual(len(calls), 3)
+        self.assertIn('repo%3Aal-munazzim%2Fspecterext-realized-price', calls[-1])
+
+    def test_second_repo_failure_does_not_mutate_existing_work(self):
+        work.REPOS_FILE.write_text(json.dumps({'repos': [
+            'cryptoadvance/specter-desktop', 'al-munazzim/specterext-realized-price']}))
+        work.add(self.conn, self.item(7)['html_url'])
+        before = list(map(tuple, self.conn.execute('SELECT * FROM work_items')))
+        def fetch(ep):
+            if 'repo%3Aal-munazzim' in ep:
+                return {'total_count': 1, 'incomplete_results': True, 'items': []}
+            return {'total_count': 1, 'incomplete_results': False, 'items': [self.item(3)]}
+        with self.assertRaises(ValueError):
+            work.monitor(self.conn, fetch)
+        self.assertEqual(list(map(tuple, self.conn.execute('SELECT * FROM work_items'))), before)
+
+    def test_new_repo_assignment_wakes_once_and_survives_idle(self):
+        work.REPOS_FILE.write_text(json.dumps({'repos': [
+            'cryptoadvance/specter-desktop', 'al-munazzim/specterext-realized-price']}))
+        other = dict(self.item(1),
+                     html_url='https://github.com/al-munazzim/specterext-realized-price/issues/1')
+        def fetch(ep):
+            if ep.startswith('search/'):
+                items = [other] if 'repo%3Aal-munazzim' in ep else []
+                return {'total_count': len(items), 'incomplete_results': False, 'items': items}
+            return other
+        first = work.monitor(self.conn, fetch)
+        self.assertEqual(first['item']['id'], 'al-munazzim/specterext-realized-price#1')
+        self.assertFalse(work.monitor(self.conn, fetch)['wake'])
+        work.ack(self.conn, first['item']['id'], first['item']['fingerprint'])
+        self.assertFalse(work.monitor(self.conn, fetch)['wake'])
+        self.assertEqual(self.conn.execute('SELECT source FROM work_items').fetchone()[0], 'assignment')
+
+    def test_repo_config_rejects_malformed_and_duplicate_entries(self):
+        for repos in ([], ['cryptoadvance/specter-desktop'] * 2,
+                      ['cryptoadvance/specter-desktop', 'evil/repo assignee:someone'],
+                      ['Bad/Repo'], [42]):
+            work.REPOS_FILE.write_text(json.dumps({'repos': repos}))
+            with self.assertRaises(ValueError):
+                work.watched_repos()
 
     def test_monitor_budget_and_unchanged_act(self):
         work.add(self.conn, self.item(1)['html_url'], 'act')

@@ -64,7 +64,7 @@ make test
 
 ## Proactive work queue
 
-The independent `work_items` table lives in the same SQLite database as notifications; it does not alter notification triage. The first `work` command migrates existing databases in place. GitHub discovery is read-only and restricted to open issues/PRs assigned to `al-munazzim` in `cryptoadvance/specter-desktop`; explicit URLs may point to other GitHub repositories. Only exact issue/PR URLs are accepted. No issues, comments, assignments, or PRs are created by this command.
+The independent `work_items` table lives in the same SQLite database as notifications; it does not alter notification triage. The first `work` command migrates existing databases in place. GitHub discovery is read-only and restricted to open issues/PRs assigned to `al-munazzim` in the repositories listed in `~/.argus/work-repos.json` (a JSON object with a `repos` array of 1–10 lowercase `owner/repo` entries). If the file is absent, only `cryptoadvance/specter-desktop` is searched. Keep that repo in the list when adding others: removing a repo marks its assignment-sourced work done. Invalid configuration or an incomplete GitHub search fails closed without advancing the queue. This allowlist is separate from `argus repo watch`, which controls notifications. Explicit URLs may point to other GitHub repositories. Only exact issue/PR URLs are accepted. No issues, comments, assignments, or PRs are created by this command.
 
 ```sh
 argus work add 'https://github.com/cryptoadvance/specter-desktop/issues/42' --mode act

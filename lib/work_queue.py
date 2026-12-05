@@ -4,11 +4,28 @@ import re
 import sqlite3
 import subprocess
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from urllib.parse import quote
 
 URL = re.compile(r'https://github\.com/([A-Za-z0-9][A-Za-z0-9-]*)/([A-Za-z0-9_.-]+)/(?:(issues)|(pull))/([1-9][0-9]*)\Z', re.ASCII)
-SEARCH = 'search/issues?q=' + quote('repo:cryptoadvance/specter-desktop assignee:al-munazzim state:open', safe='')
+DEFAULT_REPOS = ('cryptoadvance/specter-desktop',)
+REPOS_FILE = Path.home() / '.argus' / 'work-repos.json'
+REPO = re.compile(r'[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+\Z', re.ASCII)
 ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+#[1-9][0-9]*\Z', re.ASCII)
+
+
+def watched_repos():
+    """Strict allowlist; a broken config must not silently retire assigned work."""
+    if not REPOS_FILE.exists():
+        return DEFAULT_REPOS
+    data = json.loads(REPOS_FILE.read_text())
+    if (not isinstance(data, dict) or set(data) != {'repos'} or
+            not isinstance(data['repos'], list) or not 1 <= len(data['repos']) <= 10 or
+            any(not isinstance(repo, str) or not REPO.fullmatch(repo) or
+                repo != repo.lower() for repo in data['repos']) or
+            len(set(data['repos'])) != len(data['repos'])):
+        raise ValueError('Invalid work-repos.json: expected 1-10 unique lowercase owner/repo entries')
+    return tuple(data['repos'])
 
 
 def canonical(url):
@@ -97,37 +114,41 @@ def github_get(endpoint):
 
 
 def discover(fetch=github_get):
-    """Fetch every search page, rejecting incomplete or inconsistent results."""
+    """Fetch every configured repo and search page, rejecting incomplete results."""
     found = {}
-    page = 1
-    count = None
-    received = 0
-    while True:
-        data = fetch(f'{SEARCH}&per_page=100&page={page}')
-        if not isinstance(data, dict) or data.get('incomplete_results') is not False:
-            raise ValueError('Incomplete GitHub search')
-        total = data.get('total_count')
-        items = data.get('items')
-        if not isinstance(total, int) or isinstance(total, bool) or total < 0 or total > 1000 or not isinstance(items, list):
-            raise ValueError('Invalid GitHub search response or result cap')
-        if count is None:
-            count = total
-        if total != count or received + len(items) > count or (received < count and not items):
-            raise ValueError('Inconsistent GitHub search pages')
-        for item in items:
-            if not isinstance(item, dict):
-                raise ValueError('Invalid search item')
-            url = item.get('html_url')
-            identity = canonical(url)
-            if not identity.startswith('cryptoadvance/specter-desktop#') or item.get('state') != 'open' or item.get('assignee', {}).get('login', '').lower() != 'al-munazzim' or not item.get('updated_at'):
-                raise ValueError('Unexpected search item')
-            found[identity] = item
-        received += len(items)
-        if received == count:
-            break
-        page += 1
-        if page > 10:
-            raise ValueError('GitHub search result cap')
+    for repo in watched_repos():
+        search = 'search/issues?q=' + quote(f'repo:{repo} assignee:al-munazzim state:open', safe='')
+        page = 1
+        count = None
+        received = 0
+        while True:
+            data = fetch(f'{search}&per_page=100&page={page}')
+            if not isinstance(data, dict) or data.get('incomplete_results') is not False:
+                raise ValueError('Incomplete GitHub search')
+            total = data.get('total_count')
+            items = data.get('items')
+            if not isinstance(total, int) or isinstance(total, bool) or total < 0 or total > 1000 or not isinstance(items, list):
+                raise ValueError('Invalid GitHub search response or result cap')
+            if count is None:
+                count = total
+            if total != count or received + len(items) > count or (received < count and not items):
+                raise ValueError('Inconsistent GitHub search pages')
+            for item in items:
+                if not isinstance(item, dict):
+                    raise ValueError('Invalid search item')
+                url = item.get('html_url')
+                identity = canonical(url)
+                if (not identity.startswith(repo + '#') or item.get('state') != 'open' or
+                        not any(a.get('login', '').lower() == 'al-munazzim' for a in (item.get('assignees') or [item.get('assignee')]) if isinstance(a, dict)) or
+                        not item.get('updated_at')):
+                    raise ValueError('Unexpected search item')
+                found[identity] = item
+            received += len(items)
+            if received == count:
+                break
+            page += 1
+            if page > 10:
+                raise ValueError('GitHub search result cap')
     return [found[key] for key in sorted(found)]
 
 
