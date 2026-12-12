@@ -4,6 +4,56 @@ Standard procedures for AI agents performing community management tasks.
 
 ## Notification Triage
 
+### Reservation lifecycle (scheduled triage workers)
+
+`argus notif lock <id>` still accepts the old positional ID, but **now prints a
+`token=<hex>` owner credential**. Existing jobs that call bare `unlock` or
+`act`/`dismiss` after `lock` must be updated before deployment: bare finalize
+cannot alter a claimed row, and bare unlock fails. Keep the token private (do
+not post it in issues or logs). Stop old CLI workers before upgrading the
+database: a pre-upgrade binary does not enforce these token checks. The
+default lease is 60 minutes; choose
+`--lease-minutes N` to exceed expected work duration. There is no renewal
+command; if the lease expires, stop work and claim again, re-reading the
+GitHub thread before any external action. A token fences DB finalization,
+**not** an already issued GitHub comment or review.
+
+```bash
+# Pseudocode for an orchestrator: parse token=... from a successful lock only.
+result=$(argus notif lock "$id" --lease-minutes 90) || exit 1
+token=${result##*token=}
+finished=0
+cleanup() {
+    if [ "$finished" -eq 0 ]; then
+        argus notif unlock "$id" --token "$token" || \
+            echo "Lease already expired/reclaimed; inspect pending notification $id" >&2
+    fi
+}
+trap cleanup EXIT   # also install INT/TERM handlers to exit through cleanup
+# Verify the exact GitHub event and complete external work here. If unfinished,
+# leave finished=0 and exit; do NOT record it as acted.
+argus notif act "$id" reviewed "Verified review" --token "$token" || exit 1
+finished=1  # act/dismiss atomically finalizes and releases the DB claim
+```
+
+On errors and graceful timeouts, run cleanup in `finally`/a shell exit trap.
+SIGKILL, process crashes and missed traps cannot run cleanup; the finite lease
+then makes the row visible in `notif list --pending` for the next run. Check
+`argus status`, `argus notif list --pending` and `argus notif audit` for
+expired/legacy locks. A fresh `lock` atomically reclaims an expired lease;
+stale tokens cannot `act`, `dismiss` or `unlock`. A new reason (for example
+`subscribed` → `mention`) retains a live claim instead of stealing it; the
+old token cannot finalize the changed event. Cleanup releases it, or it
+reappears on expiry. Same-reason GitHub activity is outside this guarantee.
+
+Pre-migration `processing=1` rows lack an owner/time. They appear in the
+pending list **as diagnostics, not claimable work**. Check the scheduler's
+currently running execution and the original worker's command history first;
+then release only the verified orphan with
+`argus notif unlock <id> --recover-legacy`. No automatic migration clears
+these rows. Do not retry an external action merely because a lease expired:
+inspect GitHub for work the old worker may have completed before recording.
+
 ### Input
 - Pending notifications from `argus notif list --pending`
 
@@ -30,6 +80,7 @@ Standard procedures for AI agents performing community management tasks.
 ### Output
 
 ```bash
+# For an unclaimed row only; when claimed, pass --token "$token" as above.
 # After processing each notification
 argus notif act <id> <action> "<brief detail>"
 

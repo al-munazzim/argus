@@ -62,6 +62,10 @@ CREATE TABLE IF NOT EXISTS notifications (
     is_own_pr INTEGER DEFAULT 0,
     ci_status TEXT,
     processing INTEGER DEFAULT 0,
+    lease_token TEXT,
+    lease_acquired_at TEXT,
+    lease_expires_at TEXT,
+    lease_reason TEXT,
     tags TEXT DEFAULT '',
     FOREIGN KEY (issue_id) REFERENCES issues(id),
     FOREIGN KEY (repo_id) REFERENCES repos(id)
