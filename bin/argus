@@ -11,7 +11,8 @@ import os
 import sqlite3
 import subprocess
 import sys
-from datetime import datetime, timedelta
+import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -58,6 +59,42 @@ def get_db() -> sqlite3.Connection:
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
     return conn
+
+def lease_now():
+    return datetime.now(timezone.utc).isoformat()
+
+def migrate_leases(conn):
+    """Add lease metadata without guessing ownership of pre-existing locks."""
+    # Serialize schema inspection with other migrating CLI processes.
+    conn.execute('BEGIN IMMEDIATE')
+    try:
+        columns = {row[1] for row in conn.execute('PRAGMA table_info(notifications)')}
+        if 'processing' not in columns:
+            conn.execute('ALTER TABLE notifications ADD COLUMN processing INTEGER DEFAULT 0')
+        for column in ('lease_token', 'lease_acquired_at', 'lease_expires_at', 'lease_reason'):
+            if column not in columns:
+                conn.execute(f'ALTER TABLE notifications ADD COLUMN {column} TEXT')
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+
+def notification(conn, prefix):
+    rows = conn.execute('SELECT * FROM notifications WHERE id LIKE ? ORDER BY id LIMIT 2',
+                        (f'{prefix}%',)).fetchall()
+    if len(rows) != 1:
+        raise ValueError(f'Notification not found or ambiguous: {prefix}')
+    return rows[0]
+
+def lease_condition(token, now):
+    if token:
+        return ('processing = 1 AND lease_token = ? AND lease_expires_at > ? '
+                'AND lease_reason = reason', [token, now])
+    return ('processing = 0 AND lease_token IS NULL', [])
+
+def lease_error(exc):
+    print(f'Error: {exc}', file=sys.stderr)
+    sys.exit(1)
 
 def init_db() -> None:
     db_path = get_db_path()
@@ -477,10 +514,13 @@ def cmd_version(args) -> None:
 def cmd_status(args) -> None:
     """Show status summary."""
     conn = get_db()
+    migrate_leases(conn)
     
     # Pending notifications
     pending = conn.execute(
-        "SELECT COUNT(*) FROM notifications WHERE dismissed = 0 AND acted_at IS NULL"
+        """SELECT COUNT(*) FROM notifications WHERE dismissed = 0 AND acted_at IS NULL
+           AND (processing = 0 OR lease_token IS NULL OR lease_expires_at <= ?)""",
+        (lease_now(),)
     ).fetchone()[0]
     
     # Recent activity (last 24h)
@@ -504,6 +544,10 @@ def cmd_status(args) -> None:
     print("ARGUS STATUS")
     print("=" * 50)
     print(f"Pending notifications:  {pending}")
+    overdue = conn.execute("SELECT COUNT(*) FROM notifications WHERE dismissed=0 AND acted_at IS NULL AND processing=1 AND lease_token IS NOT NULL AND lease_expires_at <= ?", (lease_now(),)).fetchone()[0]
+    legacy = conn.execute("SELECT COUNT(*) FROM notifications WHERE dismissed=0 AND acted_at IS NULL AND processing=1 AND lease_token IS NULL").fetchone()[0]
+    print(f"Expired leases:         {overdue} (claim again with notif lock)")
+    print(f"Legacy locks:           {legacy} (inspect worker, then notif unlock <id> --recover-legacy)")
     print(f"Activity (24h):         {recent_activity}")
     print(f"Open escalations:       {open_escalations}")
     if last_poll:
@@ -573,6 +617,7 @@ def cmd_notif_pull(args) -> None:
     
     # Ensure new columns exist (migration for existing DBs)
     _migrate_filter_columns(conn)
+    migrate_leases(conn)
     
     # Determine backend
     backend = getattr(args, 'backend', None) or get_backend()
@@ -600,7 +645,7 @@ def cmd_notif_pull(args) -> None:
         
         # Check if already exists
         existing = conn.execute(
-            "SELECT id, reason, dismissed FROM notifications WHERE id = ?",
+            "SELECT id, reason, dismissed, processing, lease_token FROM notifications WHERE id = ?",
             (notif_id,)
         ).fetchone()
         
@@ -611,10 +656,10 @@ def cmd_notif_pull(args) -> None:
             # Only re-open if the reason actually changed (e.g. subscribed → mention).
             # If dismissed with same reason, GitHub is just re-serving the same
             # notification — mark it done on GitHub to stop the loop.
-            if old_reason != new_reason:
+            if old_reason != new_reason and not args.dry_run:
                 conn.execute(
                     "UPDATE notifications SET reason = ?, dismissed = 0, "
-                    "action_taken = NULL, acted_at = NULL, "
+                    "action_taken = NULL, acted_at = NULL, lease_reason = NULL, "
                     "filter_reason = 'RE-OPENED: new activity detected (was dismissed, reason: ' || ? || ' → ' || ? || ')' "
                     "WHERE id = ?",
                     (new_reason, old_reason, new_reason, notif_id)
@@ -743,13 +788,15 @@ def _migrate_filter_columns(conn: sqlite3.Connection) -> None:
 def cmd_notif_list(args) -> None:
     """List notifications."""
     conn = get_db()
+    migrate_leases(conn)
     
     query = "SELECT * FROM notifications"
     conditions = []
     params = []
     
     if args.pending:
-        conditions.append("dismissed = 0 AND acted_at IS NULL AND processing = 0")
+        conditions.append("dismissed = 0 AND acted_at IS NULL AND (processing = 0 OR lease_token IS NULL OR lease_expires_at <= ?)")
+        params.append(lease_now())
     if getattr(args, 'dismissed', False):
         conditions.append("dismissed = 1")
     if getattr(args, 'own', False):
@@ -767,6 +814,7 @@ def cmd_notif_list(args) -> None:
     
     if not notifications:
         print("No notifications found.")
+        conn.close()
         return
     
     for n in notifications:
@@ -783,6 +831,12 @@ def cmd_notif_list(args) -> None:
             tags_str = ""
         print(f"{status}{own_tag}{ci_tag}{tags_str} [{n['id'][:8]}] {n['title'][:60]}")
         print(f"   Repo: {n['repo_id']} | Reason: {n['reason']}")
+        if locked and n['lease_token'] is None:
+            print('   Legacy lock: inspect active worker; recover with notif unlock <id> --recover-legacy')
+        elif locked and n['lease_expires_at'] and n['lease_expires_at'] <= lease_now():
+            print('   Expired lease: claim again with notif lock <id>')
+        elif locked:
+            print(f"   Active lease until {n['lease_expires_at']}")
         if n["filter_reason"]:
             print(f"   Filter: {n['filter_reason']}")
         if n["url"]:
@@ -794,73 +848,86 @@ def cmd_notif_list(args) -> None:
 def cmd_notif_act(args) -> None:
     """Mark notification as acted on."""
     conn = get_db()
-    
-    # Find notification by prefix match
-    notif = conn.execute(
-        "SELECT * FROM notifications WHERE id LIKE ?",
-        (f"{args.id}%",)
-    ).fetchone()
-    
-    if not notif:
-        print(f"Error: Notification not found: {args.id}", file=sys.stderr)
-        sys.exit(1)
-    
-    action = args.action
-    detail = args.detail or ""
-    
-    conn.execute("""
-        UPDATE notifications 
-        SET acted_at = ?, action_taken = ?
-        WHERE id = ?
-    """, (datetime.now().isoformat(), f"{action}: {detail}".strip(": "), notif["id"]))
-    
-    # Log the activity
-    # sqlite3.Row doesn't have .get() — use dict() or try/except
-    notif_dict = dict(notif)
-    conn.execute("""
-        INSERT INTO activity_log (issue_id, action, detail, github_url)
-        VALUES (?, ?, ?, ?)
-    """, (notif_dict.get("issue_id"), action, detail or notif_dict.get("title", ""), notif_dict.get("url")))
-    
-    conn.commit()
-    conn.close()
-    
+    migrate_leases(conn)
+    try:
+        conn.execute('BEGIN IMMEDIATE')
+        notif = notification(conn, args.id)
+        where, values = lease_condition(getattr(args, 'token', None), lease_now())
+        action = args.action
+        detail = args.detail or ""
+        changed = conn.execute(f"""UPDATE notifications SET acted_at = ?, action_taken = ?,
+            processing = 0, lease_token = NULL, lease_acquired_at = NULL,
+            lease_expires_at = NULL, lease_reason = NULL
+            WHERE id = ? AND dismissed = 0 AND acted_at IS NULL AND {where}""",
+            [lease_now(), f"{action}: {detail}".strip(": "), notif['id'], *values])
+        if changed.rowcount != 1:
+            raise ValueError('claim missing, expired, changed, or already finalized; reacquire and inspect')
+        notif_dict = dict(notif)
+        conn.execute("""INSERT INTO activity_log (issue_id, action, detail, github_url)
+                        VALUES (?, ?, ?, ?)""",
+                     (notif_dict.get('issue_id'), action, detail or notif_dict.get('title', ''), notif_dict.get('url')))
+        conn.commit()
+    except (ValueError, sqlite3.Error) as exc:
+        conn.rollback()
+        lease_error(exc)
+    finally:
+        conn.close()
     print(f"✓ Marked notification as acted: {action}")
 
 def cmd_notif_lock(args) -> None:
-    """Lock notification to prevent duplicate processing."""
+    """Atomically claim an unlocked or expired notification."""
     conn = get_db()
-    notif = conn.execute(
-        "SELECT * FROM notifications WHERE id LIKE ?",
-        (f"{args.id}%",)
-    ).fetchone()
-    if not notif:
-        print(f"Error: Notification not found: {args.id}", file=sys.stderr)
-        sys.exit(1)
-    if notif["processing"]:
-        print(f"⚠ Already locked: {notif['id'][:8]}")
-        sys.exit(1)
-    conn.execute("UPDATE notifications SET processing = 1 WHERE id = ?", (notif["id"],))
-    conn.commit()
-    conn.close()
-    print(f"🔒 Locked: {notif['id'][:8]}")
-
+    migrate_leases(conn)
+    try:
+        if args.lease_minutes <= 0:
+            raise ValueError('lease-minutes must be positive')
+        conn.execute('BEGIN IMMEDIATE')
+        notif = notification(conn, args.id)
+        now = lease_now()
+        token = uuid.uuid4().hex
+        expires = (datetime.now(timezone.utc) + timedelta(minutes=args.lease_minutes)).isoformat()
+        changed = conn.execute("""UPDATE notifications SET processing=1, lease_token=?,
+            lease_acquired_at=?, lease_expires_at=?, lease_reason=reason
+            WHERE id=? AND dismissed=0 AND acted_at IS NULL AND
+            (processing=0 OR (processing=1 AND lease_token IS NOT NULL AND lease_expires_at <= ?))""",
+            (token, now, expires, notif['id'], now))
+        if changed.rowcount != 1:
+            raise ValueError('active claim, legacy lock, or finalized notification; inspect notif list')
+        conn.commit()
+    except (ValueError, sqlite3.Error) as exc:
+        conn.rollback()
+        lease_error(exc)
+    finally:
+        conn.close()
+    print(f"🔒 Locked: {notif['id'][:8]} token={token}")
 
 def cmd_notif_unlock(args) -> None:
-    """Unlock notification after processing completes."""
+    """Release only the current owner's claim, or explicitly recover legacy state."""
     conn = get_db()
-    notif = conn.execute(
-        "SELECT * FROM notifications WHERE id LIKE ?",
-        (f"{args.id}%",)
-    ).fetchone()
-    if not notif:
-        print(f"Error: Notification not found: {args.id}", file=sys.stderr)
-        sys.exit(1)
-    conn.execute("UPDATE notifications SET processing = 0 WHERE id = ?", (notif["id"],))
-    conn.commit()
-    conn.close()
+    migrate_leases(conn)
+    try:
+        conn.execute('BEGIN IMMEDIATE')
+        notif = notification(conn, args.id)
+        if getattr(args, 'recover_legacy', False):
+            if getattr(args, 'token', None):
+                raise ValueError('legacy recovery cannot use a token')
+            where, values = 'processing=1 AND lease_token IS NULL', []
+        else:
+            if not getattr(args, 'token', None):
+                raise ValueError('token required; for legacy locks use --recover-legacy after checking worker')
+            where, values = 'processing=1 AND lease_token=? AND lease_expires_at > ?', [args.token, lease_now()]
+        changed = conn.execute(f"""UPDATE notifications SET processing=0, lease_token=NULL,
+            lease_acquired_at=NULL, lease_expires_at=NULL, lease_reason=NULL
+            WHERE id=? AND {where}""", [notif['id'], *values])
+        if changed.rowcount != 1:
+            raise ValueError('claim no longer current; cannot unlock')
+        conn.commit()
+    except (ValueError, sqlite3.Error) as exc:
+        conn.rollback()
+        lease_error(exc)
+    finally:
+        conn.close()
     print(f"🔓 Unlocked: {notif['id'][:8]}")
-
 
 def cmd_notif_tag(args) -> None:
     """Add a tag to a notification."""
@@ -947,52 +1014,57 @@ def cmd_notif_check_prior(args) -> None:
 def cmd_notif_dismiss(args) -> None:
     """Dismiss notification."""
     conn = get_db()
-    
-    # Find notification by prefix match
-    notif = conn.execute(
-        "SELECT * FROM notifications WHERE id LIKE ?",
-        (f"{args.id}%",)
-    ).fetchone()
-    
-    if not notif:
-        print(f"Error: Notification not found: {args.id}", file=sys.stderr)
-        sys.exit(1)
-    
-    reason = args.reason or "dismissed"
-    
-    conn.execute("""
-        UPDATE notifications 
-        SET dismissed = 1, action_taken = ?
-        WHERE id = ?
-    """, (f"dismissed: {reason}", notif["id"]))
-    
-    # Auto-log activity
-    title = notif["title"] or "-"
-    detail = f"Dismissed: {reason} — {title}"
-    conn.execute(
-        "INSERT INTO activity_log (issue_id, action, detail, github_url) VALUES (?, ?, ?, ?)",
-        (notif["repo_id"], "dismiss", detail, notif["url"])
-    )
-    
-    conn.commit()
-    conn.close()
-    
+    migrate_leases(conn)
+    try:
+        conn.execute('BEGIN IMMEDIATE')
+        notif = notification(conn, args.id)
+        reason = args.reason or 'dismissed'
+        where, values = lease_condition(getattr(args, 'token', None), lease_now())
+        changed = conn.execute(f"""UPDATE notifications SET dismissed=1, action_taken=?,
+            processing=0, lease_token=NULL, lease_acquired_at=NULL,
+            lease_expires_at=NULL, lease_reason=NULL
+            WHERE id=? AND dismissed=0 AND acted_at IS NULL AND {where}""",
+            [f'dismissed: {reason}', notif['id'], *values])
+        if changed.rowcount != 1:
+            raise ValueError('claim missing, expired, changed, or already finalized; reacquire and inspect')
+        title = notif['title'] or '-'
+        conn.execute('INSERT INTO activity_log (issue_id, action, detail, github_url) VALUES (?, ?, ?, ?)',
+                     (notif['repo_id'], 'dismiss', f'Dismissed: {reason} — {title}', notif['url']))
+        conn.commit()
+    except (ValueError, sqlite3.Error) as exc:
+        conn.rollback()
+        lease_error(exc)
+    finally:
+        conn.close()
     print(f"✓ Dismissed notification: {reason}")
 
 def cmd_notif_audit(args) -> None:
     """Audit stale notifications and create escalations."""
     conn = get_db()
+    # Minimal legacy audit fixtures need no lease migration for their existing behavior.
+    has_processing = 'processing' in {row[1] for row in conn.execute('PRAGMA table_info(notifications)')}
+    if has_processing:
+        migrate_leases(conn)
+        locked = conn.execute("""SELECT id, lease_token, lease_expires_at FROM notifications
+            WHERE dismissed=0 AND acted_at IS NULL AND processing=1""").fetchall()
+        for row in locked:
+            if row['lease_token'] is None:
+                print(f"Legacy locked notification {row['id']}: inspect worker, then notif unlock {row['id']} --recover-legacy")
+            elif row['lease_expires_at'] <= lease_now():
+                print(f"Expired lease notification {row['id']}: reclaim with notif lock {row['id']}")
     
     stale_hours = args.stale_hours or 48
     cutoff = (datetime.now() - timedelta(hours=stale_hours)).isoformat()
     
+    active_clause = "AND NOT (processing=1 AND lease_token IS NOT NULL AND lease_expires_at > ?)" if has_processing else ""
     stale = conn.execute("""
         SELECT * FROM notifications 
         WHERE dismissed = 0 AND acted_at IS NULL AND seen_at < ?
-    """, (cutoff,)).fetchall()
+    """ + active_clause, (cutoff, lease_now()) if has_processing else (cutoff,)).fetchall()
     
     if not stale:
         print("✓ No stale notifications found")
+        conn.close()
         return
     
     print(f"Found {len(stale)} stale notifications (>{stale_hours}h):")
@@ -1353,16 +1425,21 @@ def main():
     act_parser.add_argument("id", help="Notification ID (prefix match)")
     act_parser.add_argument("action", help="Action taken")
     act_parser.add_argument("detail", nargs="?", help="Additional detail")
+    act_parser.add_argument('--token', help='Current claim token (required for claimed rows)')
     
     dismiss_parser = notif_sub.add_parser("dismiss", help="Dismiss notification")
     dismiss_parser.add_argument("id", help="Notification ID (prefix match)")
     dismiss_parser.add_argument("reason", nargs="?", help="Dismissal reason")
+    dismiss_parser.add_argument('--token', help='Current claim token (required for claimed rows)')
     
     lock_parser = notif_sub.add_parser("lock", help="Lock notification for processing")
     lock_parser.add_argument("id", help="Notification ID (prefix match)")
+    lock_parser.add_argument('--lease-minutes', type=int, default=60, help='Lease lifetime, default 60 minutes')
     
     unlock_parser = notif_sub.add_parser("unlock", help="Unlock notification after processing")
     unlock_parser.add_argument("id", help="Notification ID (prefix match)")
+    unlock_parser.add_argument('--token', help='Current claim token')
+    unlock_parser.add_argument('--recover-legacy', action='store_true', help='Explicitly release unowned pre-migration lock after checking worker')
     
     tag_parser = notif_sub.add_parser("tag", help="Add tag to notification")
     tag_parser.add_argument("id", help="Notification ID (prefix match)")
